@@ -57,7 +57,13 @@ fn hex_val(b: u8) -> Option<u8> {
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<axum::http::Response<axum::body::Body>> {
     console_error_panic_hook::set_once();
 
-    let d1: Arc<D1Database> = Arc::new(env.d1("DB")?);
+    // D1 binding name: prefer the explicit production name used by real
+    // deployments (selfsync_prod), fall back to `DB` for the public example
+    // template and staging. This keeps both configs working without edits.
+    let d1: Arc<D1Database> = Arc::new(
+        env.d1("selfsync_prod")
+            .or_else(|_| env.d1("DB"))?,
+    );
     let db = d1bridge::connect_d1(Arc::clone(&d1))
         .await
         .map_err(|e| worker::Error::from(e.to_string()))?;
