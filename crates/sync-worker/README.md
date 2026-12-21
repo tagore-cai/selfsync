@@ -2,6 +2,8 @@
 
 把 selfsync 完整跑在 Cloudflare Workers 上：同步协议、设备管理页、D1 存储、预发布与回滚。
 
+**快速导航**：[状态](#状态) · [部署步骤](#部署步骤生产变更需你明确授权后执行) · [使用手册](#使用手册日常操作) · [账户体系与 FakeGaia](#-chromium--内置-fakegaia完全脱离-google-的同步已验证) · [本地测试](#本地测试wrangler-dev) · [回滚](#回滚) · [故障排查](#六故障排查)
+
 ## 状态
 
 **同步核心与原生 server 已完成 parity；真实 Chrome 和 Chromium 端到端均已验证通过。**
@@ -24,7 +26,7 @@
 
 已知限制：
 - COMMIT 冲突检测读取该用户全部实体（正确但非最优；数据量大时改为只查本批 `id_string`）。
-- admin 的安全由 Cloudflare Access 承担（见下），不是原生的 loopback 绑定。
+- admin 有独立的邮箱+密码登录（见"账户体系"）；Cloudflare Access 是可选的第二层，不是必需。
 
 ## 构建与验证
 
@@ -37,7 +39,7 @@ cd crates/sync-worker && npx wrangler deploy --dry-run
 ```
 
 已验证：`cargo check` / `worker-build --release` / `wrangler deploy --dry-run` 均通过；
-Upload 2.21 MiB / gzip 603 KiB（限额 64 MiB）；D1 / Assets / 变量 binding 正确识别；原生 server `cargo check` 无回归。
+Upload 2.44 MiB / gzip 666 KiB（限额 64 MiB）；D1 / Assets / 变量 binding 正确识别；原生 server `cargo check` 无回归。
 
 ## 安全模型（重要）
 
@@ -45,9 +47,10 @@ sync 协议**没有认证**，而且 Chromium/Edge 的 sync engine 不会跟随 
 所以 **`/command` 等同步端点不能用 Cloudflare Access 的交互式登录保护**。这跟原生 server
 "anything that can reach the port can read your data" 的设计一致——它本来就是给 LAN/Tailscale 用的。
 
-- **`/admin/*` 必须用 Cloudflare Access 保护**（这是唯一的管理入口，含敏感操作）。
+- **`/admin/*` 有自己的邮箱+密码登录**（首次访问自助创建管理员）；可选再叠加 Cloudflare Access 作为第二层。
 - **`/command`、`/healthz` 保持无 Access**：靠"知道 URL 的人才能同步"这一弱保护。
   要更强保护，只能放在 Zero Trust / 私有网络之后（见"公网暴露"一节）。
+- **`/signin/*`（FakeGaia 登录）不能加 Access**：Chromium 的登录跳转完成不了交互式登录。
 
 ## 部署步骤（生产变更，需你明确授权后执行）
 
@@ -93,6 +96,103 @@ sync 协议**没有认证**，而且 Chromium/Edge 的 sync engine 不会跟随 
    admin 密码之外的第二层。绝不要给 `/command` 或 `/signin/*` 加 Access——浏览器
    sync engine 和登录跳转都完成不了交互式登录。
 
+## 使用手册（日常操作）
+
+### 一、从零到能用（生产环境完整流程）
+
+```bash
+# 1) 建库（各一次），把输出的 database_id 填进 wrangler.jsonc
+npx wrangler d1 create selfsync-prod
+npx wrangler d1 create selfsync-staging
+
+# 2) 建表（各一次；重复执行安全，都是 CREATE IF NOT EXISTS）
+npx wrangler d1 execute selfsync-prod   --file=./schema.sql --remote
+npx wrangler d1 execute selfsync-staging --file=./schema.sql --remote
+
+# 3) 部署（先 staging 验证，再生产）
+npx wrangler deploy --env staging
+npx wrangler deploy --env ""
+
+# 4) 初始化管理员：浏览器打开 https://sync.example.com/admin/login
+#    首次显示"创建第一个管理员" → 填邮箱 + 密码
+# 5) 添加 Gaia 账户：登录后进 /admin/accounts → 填邮箱 + 密码 → 添加
+```
+
+至此服务端就绪。域名 DNS/证书由 Cloudflare Custom Domain 自动配置，无需手动管证书。
+
+### 二、管理员日常操作
+
+登录 `https://sync.example.com/admin`（邮箱密码是第 4 步设的），三个页面：
+
+| 页面 | 功能 |
+|---|---|
+| `/admin`（设备与用户） | 看所有设备/账号；批准或拉黑设备；开关"新设备需要审批"；设置设备上限（1-1000） |
+| `/admin/accounts` | 增删改 Gaia 同步账户（邮箱 + 密码） |
+| `/admin/login` | 登录 / 首次创建管理员 |
+
+- **设备审批**：默认关闭（新设备自动批准）。开启后新设备进"待审批"，浏览器会收到 `TRANSIENT_ERROR` 并自动重试，你在页面点"批准"后下次重试即恢复。
+- **设备上限**：默认 20，只数"已批准 + 待审批"，拉黑的设备不占额度。
+- **拉黑设备**：状态变 `rejected`，即使关掉审批开关也不会放行。
+- **改 Gaia 账户密码**：`/admin/accounts` 里同邮箱重新提交 + 新密码；密码留空则保留原密码。
+
+### 三、多用户怎么用
+
+每个 Gaia 账户（email）是**独立的数据空间**：
+```
+管理员 admin@example.com（只管后台，不参与同步）
+ ├─ Gaia 账户 alice@example.com → Alice 的书签/历史/扩展（D1 中 user=alice）
+ └─ Gaia 账户 bob@example.com   → Bob 的数据（D1 中 user=bob，与 Alice 完全隔离）
+```
+- 在 Alice 的 Chromium profile 用 `alice@example.com` 登录 → 只同步 Alice 的数据。
+- Bob 用自己账户登录 → 拿到 Bob 的空间。同一账户在多台设备共享一份数据。
+- 管理员**不能**直接读用户同步内容（书签等是 protobuf blob，且密码类数据端到端加密）。
+
+### 四、浏览器接入（两种方式）
+
+**方式 A：Google Chrome（简单，但需要 Google 账号登录）**
+```bash
+google-chrome-stable --sync-url=https://sync.example.com
+```
+用已有 Google 账号 profile 打开，开启同步即可。登录只用于建立身份，同步内容走你的服务器。
+
+**方式 B：Chromium（完全脱离 Google，推荐隐私场景）**
+```bash
+chromium --user-data-dir=$HOME/.selfsync-chromium \
+  --sync-url=https://sync.example.com \
+  --gaia-url=https://auth.example.com \
+  --google-apis-url=https://auth.example.com \
+  --lso-url=https://auth.example.com \
+  --oauth2-client-id=1234 --oauth2-client-secret=2345
+```
+然后：
+1. 打开 `chrome://settings/syncSetup` → 点登录 → 跳到 `auth.example.com` 的登录页。
+2. 输入你在 `/admin/accounts` 添加的 Gaia 账户邮箱 + 密码。
+3. 回到设置页点"以 <email> 的身份继续"（Dice consent）。
+4. `chrome://sync-internals` 应显示 `Transport State=Active`、`Server URL=https://sync.example.com/`。
+
+**判断同步是否真的工作**：`chrome://sync-internals` → Traffic Log 有 Commit/GetUpdates 记录；或服务端 `wrangler tail` 看到 `POST /command` 200。
+
+### 五、数据安全与备份
+
+- **备份**：D1 是 SQLite，用 `npx wrangler d1 export selfsync-prod --remote --output=backup.sql`。
+- **恢复**：Time Travel（付费 30 天 / 免费 7 天）见"回滚"章节。
+- **会话密钥**：会话 cookie 用 `SESSION_SECRET` 签名，默认有开发用常量。生产必须注入：
+  在 `wrangler.toml`/构建环境设置 `SESSION_SECRET`，或用 `wrangler secret put SESSION_SECRET`（注意当前实现是编译期 `option_env!`，需在**构建时**注入该环境变量后重新 `worker-build`）。
+- **不要**把 D1 数据库、备份、或 `SESSION_SECRET` 提交到 git。
+
+### 六、故障排查
+
+| 症状 | 原因 / 处理 |
+|---|---|
+| `chrome://sync-internals` 显示 `Not signed in` | 未登录身份：Chrome 需登录 Google 账号；Chromium 需走 FakeGaia 登录页 |
+| `Signed In, Not Consented for Sync` | 已登录但没点同意：去 `chrome://settings/syncSetup` 点"以 <email> 的身份继续" |
+| Server URL 是 `clients4.google.com` | 启动参数没生效：确认命令行带 `--sync-url`，检查 `chrome://version` 的命令行 |
+| 设备一直"待审批" | 去 `/admin` 点批准；刷新浏览器或重启使其重试 |
+| `/admin` 跳登录页 | 正常（需登录）；首次会自动显示创建管理员表单 |
+| 登录页报"邮箱或密码错误" | 用 Gaia 账户（`/admin/accounts` 里建的），不是管理员账户 |
+| `POST /command` 404 | 确认 URL 尾斜杠已处理（代码里 fetch handler 有 normalize）；检查是否部署了最新版本 |
+| GET_UPDATES 返回 `specifics=none` | D1 BLOB 解码问题，确认 `d1bridge.rs` 的 blob 分支存在 |
+
 ## 公网暴露的更强保护（可选）
 
 如果要从公网安全访问但又担心 sync 端点无认证，正确做法不是 Access 交互登录，而是：
@@ -104,7 +204,7 @@ sync 协议**没有认证**，而且 Chromium/Edge 的 sync engine 不会跟随 
 `wrangler.jsonc` 的 `[env.staging]` 是独立 Worker（`selfsync-worker-staging`），
 独立 D1（`selfsync-staging`）、独立域名、`SELFSYNC_ENV=staging`。
 bindings 和 env vars **不继承顶层**，必须逐项显式声明（已在配置中完成）。
-admin 页面也在 staging 域名下，同样用 Access 保护。
+admin 页面也在 staging 域名下，首次访问同样自助创建管理员（staging 的管理员与生产独立）。
 
 ## 回滚
 
