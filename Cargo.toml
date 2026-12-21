@@ -1,3 +1,12 @@
 [workspace]
-members = ["crates/sync-server", "crates/nigori"]
+members = ["crates/sync-server", "crates/nigori", "crates/sync-worker"]
 resolver = "3"
+
+# Note: sync-worker depends on SeaORM master (git) for the `proxy` feature that
+# bridges D1; sync-server stays on crates.io SeaORM 1.x with sqlx-sqlite. Cargo
+# keeps these as two separate packages since the sources differ.
+
+[profile.release]
+lto = true
+codegen-units = 1
+# Do NOT set strip = true — it removes wasm-bindgen's target_features section.

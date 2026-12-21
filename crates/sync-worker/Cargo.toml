@@ -1,0 +1,62 @@
+[package]
+name = "selfsync-worker"
+version = "0.2.1"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+askama = "0.16"
+async-trait = "0.1"
+base64 = "0.22"
+prost = "0.13"
+rand = "0.9"
+uuid = { version = "1", features = ["v4", "js"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# getrandom 0.3 needs BOTH the `wasm_js` feature and the cfg flag (in
+# .cargo/config.toml) for uuid::new_v4 to work on wasm32-unknown-unknown.
+getrandom = { version = "0.3", features = ["wasm_js"] }
+# getrandom 0.2 comes transitively via nigori -> scrypt -> password-hash.
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+# Shared pure-computation crates from the workspace (wasm-safe).
+# nigori is required by the keystore-Nigori initialization path.
+selfsync-nigori = { path = "../nigori" }
+
+# Cloudflare Workers runtime. `axum` feature lets an axum Router be called
+# directly from the fetch handler via tower_service::Service; `d1` exposes
+# the D1 binding; `http` adapts HttpRequest/Response to http types.
+worker = { version = "0.9", features = ["axum", "d1", "http"] }
+worker-macros = { version = "0.9", features = ["http"] }
+tower-service = "0.3"
+tower = "0.5"
+tower-http = { version = "0.6", default-features = false, features = ["decompression-gzip", "normalize-path"] }
+# Must be declared explicitly even though `worker` re-exports an axum Router:
+# our handler signatures and body types name axum types directly.
+axum = { version = "0.8", default-features = false, features = ["macros", "query", "form"] }
+js-sys = "0.3"
+
+wasm-bindgen = "0.2"
+console_error_panic_hook = "0.1"
+
+# SeaORM via git master: crates.io releases (1.1.20 / 2.0.4) do NOT yet ship
+# the `proxy` feature needed to bridge D1 into a DatabaseConnection. Pinned to
+# a specific commit for reproducibility. NOTE: proxy transactions are no-ops,
+# so COMMIT currently runs non-atomically (documented as a known limitation).
+sea-orm = { git = "https://github.com/SeaQL/sea-orm.git", rev = "84f933dc2e5fd191f0553b19d4f341d295783799", default-features = false, features = ["macros", "proxy"] }
+
+[build-dependencies]
+heck = "0.5"
+prost-build = "0.13"
+prost-types = "0.13"
+protoc-bin-vendored = "3"
+
+# `base64` is for the next slice; both getrandom deps exist purely to enable
+# wasm JS backends for transitive crates. Rust reports them unused by design.
+[lints.rust]
+unused_crate_dependencies = "allow"

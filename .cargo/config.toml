@@ -1,0 +1,4 @@
+# wasm32 builds need getrandom's JS backend (used by uuid::new_v4 in selfsync).
+# Target-specific on purpose: native sync-server builds are unaffected.
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']

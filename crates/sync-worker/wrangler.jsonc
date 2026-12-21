@@ -1,0 +1,62 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "selfsync-worker",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-12-21",
+  "compatibility_flags": ["nodejs_compat"],
+
+  "build": {
+    "command": "cargo install -q worker-build --version 0.9.0 && worker-build --release"
+  },
+
+  "vars": {
+    "SELFSYNC_ENV": "production"
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "selfsync-prod",
+      "database_id": "REPLACE_WITH_PROD_D1_DATABASE_ID"
+    }
+  ],
+
+  // Static assets are optional for selfsync (the admin page is SSR with
+  // inline CSS/JS). Kept here so branding/docs assets can be served if needed.
+  // `run_worker_first` ensures /command is never shadowed by a static file.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/command", "/chrome-sync/*", "/v1/*", "/healthz"]
+  },
+
+  // Custom domain: Cloudflare provisions DNS + certificate automatically.
+  // SECURITY: create a Cloudflare Access application for <domain>/admin/*
+  // (both prod and staging) to protect the manage page. Do NOT put Access on
+  // /command — the browser sync engine cannot complete an interactive login.
+  "routes": [
+    { "pattern": "sync.example.com", "custom_domain": true }
+  ],
+
+  "observability": {
+    "enabled": true
+  },
+
+  // Persistent staging Worker with its own D1 database and hostname.
+  "env": {
+    "staging": {
+      "name": "selfsync-worker-staging",
+      "vars": { "SELFSYNC_ENV": "staging" },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "selfsync-staging",
+          "database_id": "REPLACE_WITH_STAGING_D1_DATABASE_ID"
+        }
+      ],
+      "routes": [
+        { "pattern": "sync-staging.example.com", "custom_domain": true }
+      ]
+    }
+  }
+}

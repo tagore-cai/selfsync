@@ -1,0 +1,6 @@
+# worker-build / wrangler build output
+/build/
+/.wrangler/
+node_modules/
+# local secrets (never commit)
+.dev.vars

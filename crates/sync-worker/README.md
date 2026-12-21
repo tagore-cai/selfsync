@@ -1,0 +1,214 @@
+# selfsync-worker（Cloudflare Workers 移植）
+
+把 selfsync 完整跑在 Cloudflare Workers 上：同步协议、设备管理页、D1 存储、预发布与回滚。
+
+## 状态
+
+**同步核心与原生 server 已完成 parity，已编译 + dry-run 验证。** 唯一未做的是真实浏览器端到端验证（需在 Cloudflare 上部署后完成）。
+
+已实现（与 sync-server 逐行对齐）：
+- `#[event(fetch)]` 入口，`worker` crate 的 `axum` feature 直接调用 axum Router；protobuf 构建期复用 92 个 `.proto`，线格式一致。
+- D1 → SeaORM 桥接（`d1bridge.rs`，基于 SeaORM 官方 proxy 示例，修复 BLOB 绑定）。
+- `/command` 及两个别名路由：COMMIT / GET_UPDATES 分派、birthday mismatch、ClientCommand / ChipBag、错误码语义。
+- **原子 COMMIT**：SeaORM 读现状 + D1 `batch()` 一次性提交所有 entity 写入与 `next_version`（整批回滚，无半应用状态）；version 冲突检测、id_map 父 id 解析、server_id 生成。
+- **GET_UPDATES**：progress token、分页、progress marker、encryption_keys 决策。
+- **新用户初始化**：Nigori（Chromium=KEYSTORE / Edge=IMPLICIT）、permanent bookmarks（Edge 第 5 个 folder）、固定 store_birthday。
+- **设备审批 / 上限**：`?client_id=` 设备准入、pending/rejected、设备上限、审批开关（写入发生在用户创建之前）。
+- **Admin 页面**：askama SSR（中英双语）挂在 `/admin/*`，含设备批准/拉黑/删除、审批开关、设备上限；同源 POST 校验。
+- gzip 请求解压、请求日志、trailing-slash 规范化（与原生中间件一致）。
+
+已知限制：
+- COMMIT 冲突检测读取该用户全部实体（正确但非最优；数据量大时改为只查本批 `id_string`）。
+- admin 的安全由 Cloudflare Access 承担（见下），不是原生的 loopback 绑定。
+
+## 构建与验证
+
+前置：`wasm32-unknown-unknown` target、`worker-build 0.9`、`wrangler`。
+`protoc` 无需系统安装（`protoc-bin-vendored`）；wasm 的 `getrandom` 由 `.cargo/config.toml` + Cargo feature 处理。
+
+```bash
+cargo check -p selfsync-worker --target wasm32-unknown-unknown
+cd crates/sync-worker && npx wrangler deploy --dry-run
+```
+
+已验证：`cargo check` / `worker-build --release` / `wrangler deploy --dry-run` 均通过；
+Upload 2.21 MiB / gzip 603 KiB（限额 64 MiB）；D1 / Assets / 变量 binding 正确识别；原生 server `cargo check` 无回归。
+
+## 安全模型（重要）
+
+sync 协议**没有认证**，而且 Chromium/Edge 的 sync engine 不会跟随 302 去 Access 登录页，
+所以 **`/command` 等同步端点不能用 Cloudflare Access 的交互式登录保护**。这跟原生 server
+"anything that can reach the port can read your data" 的设计一致——它本来就是给 LAN/Tailscale 用的。
+
+- **`/admin/*` 必须用 Cloudflare Access 保护**（这是唯一的管理入口，含敏感操作）。
+- **`/command`、`/healthz` 保持无 Access**：靠"知道 URL 的人才能同步"这一弱保护。
+  要更强保护，只能放在 Zero Trust / 私有网络之后（见"公网暴露"一节）。
+
+## 部署步骤（生产变更，需你明确授权后执行）
+
+1. 建 D1 数据库并填 ID 到 `wrangler.jsonc`（`<...>` 是占位符，务必替换）：
+   ```bash
+   npx wrangler d1 create selfsync-prod
+   npx wrangler d1 create selfsync-staging
+   ```
+2. 初始化 schema（Workers 不跑 `Migrator::up`，每个库执行一次）：
+   ```bash
+   npx wrangler d1 execute selfsync-prod   --file=./schema.sql --remote
+   npx wrangler d1 execute selfsync-staging --file=./schema.sql --remote
+   ```
+3. 自定义域名：把 `wrangler.jsonc` 里 `sync.example.com` / `sync-staging.example.com`
+   换成你的真实域名（域名需接入 Cloudflare zone）。
+4. **Cloudflare Access 保护 admin**：在 Zero Trust → Access → Applications 建应用，
+   - Application domain 填 `sync.example.com/admin/*`（staging 同理填 staging 域名的 `/admin/*`）。
+   - Access policy 只允许你的账号/邮箱。
+   - 不要给 `/command` 建 Access 应用（sync engine 无法登录）。
+5. 先部署 staging，验证后再 production：
+   ```bash
+   npx wrangler deploy --env staging
+   npx wrangler deploy --env ""
+   ```
+6. 浏览器接入：
+   ```bash
+   google-chrome-stable --sync-url=https://sync.example.com
+   microsoft-edge       --sync-url=https://sync.example.com
+   ```
+   打开 `chrome://sync-internals` 确认 Sync Service URL；首次会有设备待审批，去
+   `https://sync.example.com/admin` 批准（该页面走 Access 登录）。
+
+## 公网暴露的更强保护（可选）
+
+如果要从公网安全访问但又担心 sync 端点无认证，正确做法不是 Access 交互登录，而是：
+- 把域名放在 Cloudflare Zero Trust 之后，用设备证书 / mTLS 访问控制；或
+- 继续用原生 server + Cloudflare Tunnel + Access（README 顶层方案），数据留在自己机器。
+
+## 预发布环境
+
+`wrangler.jsonc` 的 `[env.staging]` 是独立 Worker（`selfsync-worker-staging`），
+独立 D1（`selfsync-staging`）、独立域名、`SELFSYNC_ENV=staging`。
+bindings 和 env vars **不继承顶层**，必须逐项显式声明（已在配置中完成）。
+admin 页面也在 staging 域名下，同样用 Access 保护。
+
+## 回滚
+
+```bash
+npx wrangler deployments list                 # 查看版本
+npx wrangler rollback <VERSION_ID>            # 生产：生成 100% 流量的新 deployment
+npx wrangler rollback <VERSION_ID> --env staging
+```
+
+约束：
+- 只能回滚到最近 100 个 / 30 天内的版本。
+- **回滚不改 bindings 或 D1 schema**；若新版本改了表结构，回滚代码后需手动恢复数据。
+- D1 数据恢复用 Time Travel（付费 30 天 / 免费 7 天）：
+  ```bash
+  npx wrangler d1 time-travel restore selfsync-prod --timestamp=<ISO8601>
+  ```
+
+## 本地测试（`wrangler dev`）
+
+已写好协议级端到端测试，15 项断言全绿。生成器 `gen_cases` 用生成的 protobuf 类型构造合法请求，避免手写 wire format。
+
+```bash
+# 终端 1：启动本地 dev（首次 release 编译约 80s）
+cd crates/sync-worker && npx wrangler dev --local --port 8787
+
+# 终端 2：全新 state 时初始化 schema（dev 已在跑）
+cd crates/sync-worker && npx wrangler d1 execute selfsync-prod --local --file=./schema.sql
+
+# 生成测试用例（从仓库根）
+PROTOC=$(find ~/.cargo/registry/src -path '*protoc-bin-vendored-macos-x86_64*/bin/protoc' | head -1) \
+  PROTOC="$PROTOC" cargo run -p selfsync-server --bin gen_cases -- encode crates/sync-worker/test-cases test@example.com
+
+# 跑测试
+bash crates/sync-worker/test-local.sh
+```
+
+覆盖：healthz、新用户初始化（Nigori + 4 个 bookmark 文件夹、加密密钥下发）、COMMIT 写入、GET_UPDATES 书签 URL/标题完整往返、幂等初始化、admin 页面、设备审批拒绝。
+
+> 测试脚本假设**干净的 D1 state**；重复运行前需 `rm -rf crates/sync-worker/.wrangler/state` 并重启 dev + 重新初始化 schema。
+
+### 真实 Chrome 端到端：两种本地模式的实测结论
+
+用 Chrome 159 + CDP 读 `chrome://sync-internals` 实测（非推测）：
+
+| 启动方式 | Transport | Disable Reasons | Server URL | 数据去向 |
+|---|---|---|---|---|
+| 仅 `--sync-url=http://127.0.0.1:8787` | Disabled | **Not signed in** | `http://127.0.0.1:8787/`（已生效） | —（engine 不启动，dev 无请求） |
+| `--enable-local-sync-backend --local-sync-backend-dir=...` | **Active** | **None** | **Uninitialized** | 本地磁盘 `profile.pb`（LoopbackServer），**不走 HTTP** |
+
+关键事实：
+- `--sync-url` 确实被 Chrome 接受（sync-internals 里 Server URL 正确），但**这条路径要求登录**——Chromium 在 `GetSyncServiceURL()` 里只读 URL，signin 检查是另一套逻辑。不登录则 `Transport State=Disabled`。
+- Chromium 确实有不需要登录的本地同步（代码审查原文："Allow sync start without sign-in if the local sync backend is on"），但它是给漫游用户配置用的，**写本地磁盘，不发给 `--sync-url`**。二者互斥，无法用"本地账户 + 不登录"把数据发到本 Worker。
+- 实测 `Sync Feature Enabled=false` 时即使 transport active 也不产生数据；开启 sync feature 仍需登录。
+
+**结论**：要让真实 Chrome 把数据同步到 selfsync-worker，必须用已登录 Google 账号的 profile + `--sync-url`（登录只用于建立身份，同步内容走你的服务器，Google 拿不到）。
+
+### 浏览器选择：用 Chrome，别用 Chromium
+
+- **Chromium 无法登录 Google 账号**（2026 年现状）：Chromium 构建缺 Google OAuth client ID/secret，且 Google 从服务器侧限制了 token 签发——个人自建 key 从 Chromium 142 起被拒（`bad client id` / `Missing authorization code due to OAuth outage`），Chromium 开发者在邮件列表明确回复"这是预期行为"。社区旧 workaround（`--oauth2-client-id`）在 138 后失效。**别在注入 key / 换 flag 上浪费时间。**
+- **`--enable-local-sync-backend` 不能对接本 Worker**：源码 `loopback_server.cc` 确认它是进程内同步服务器模拟——实体存内存 `EntityMap`，状态用 `sync_pb::LoopbackServerProto` 序列化到**本地文件**，`HandleCommand()` 直接收发 protobuf 对象（返回的 `net::HTTP_OK` 只是模拟状态码）。构造函数只收本地文件路径 + 写入 task runner，**没有任何远程 URL 参数**，无法连接 HTTP 服务器。
+- **结论**：selfsync 依赖 Chrome 登录来启动 sync engine。既然目标是"数据同步到自己的服务器"，直接用 **Google Chrome** + `--sync-url`（已完整验证），用哪个内核无所谓。若坚持不用任何 Google 账号，selfsync 这条路不成立，应改 Floccus 这类扩展方案（不同协议，与本 Worker 不互通）。
+
+### ⚠️ 严重警告：绝不要用已同步过 Google 的旧 profile 连新空服务器
+
+这是实测踩过的大坑（恢复了几个小时）：把**已登录 Google 且有真实数据的 profile** 用 `--sync-url` 指向一个**全新空服务器**，Chrome 会因为 birthday 不匹配（`z00000167-...` vs `ProductionEnvironmentDefinition`）判定"数据空间不同"，触发 initial merge 重置，**用服务器上的少量数据覆盖本地全部书签**。
+
+- 这不是 Worker 代码的 bug：逐行 diff 确认 get_updates / init / commit / progress / birthday 检查与原生 selfsync-server 完全一致，原生 server 同样会这样。
+- 这是 selfsync 方案的已知行为：顶层 FAQ 明确写"重置数据库后用全新 Profile 测试，确认后再决定老 Profile 要不要重置（清掉本地同步数据）"。
+- **正确测试姿势**：只用全新 profile（`--user-data-dir=/tmp/...`）连 selfsync。绝不碰日常 profile。
+- 真出事了：Google 云端数据通常在 `chrome.google.com/sync` 完好保留，用**全新 profile 重新登录 Google 同步**即可恢复；不要在污染的旧 profile 上切回，否则可能把空状态反向推上云端。
+
+### ✅ 真实 Chrome 端到端已验证（用全新数据，勿用日常 profile）
+
+用一个已登录的 profile + 全新空 dev 实测（**注意：验证同步链路可行，但代价是该 profile 本地数据被服务器状态覆盖**）：
+- dev 日志持续出现真实请求 `POST /command?client=Google+Chrome&client_id=<真实GUID>`，全部 200。
+- D1 从 1 用户 / 6 实体 / 1 设备 → **2 用户 / 242 实体 / 3 设备**（扩展、历史等入库）。
+- 数据类型分布：ExtensionSetting 175、Extension 42、Bookmark 10、Session 8、History 7、Preference 4、Nigori 2、DeviceInfo 1——协议解析正确。
+- 真实书签 `specifics` BLOB 解码出 `chrome-extension://.../index.html` URL、PNG favicon、guid，BLOB 往返成立。
+
+启动命令：`google-chrome-stable --user-data-dir=/tmp/selfsync-test --sync-url=http://127.0.0.1:8787`。**仅供全新测试 profile 使用**，不要拿它启动日常 profile。从沙箱 shell 无法操作桌面 GUI（osascript 被拦），退出/登录需用户手动完成。
+
+### ✅ 干净隔离 profile 的完整双向验证（推荐复现方式）
+
+用一个**全新 profile**（`--user-data-dir=/tmp/selfsync-clean-test` + `--sync-url=http://127.0.0.1:8787` + `--remote-debugging-port=9223`），登录后实测：
+- `Transport State=Active`，Server URL 正确，dev 请求全 200。
+- **客户端→服务器**：用 CDP `chrome.bookmarks.create()` 注入书签 `SelfSync Worker Test`，15 秒内出现在 D1（data_type_id=32904，specifics 含完整 URL+标题）→ COMMIT 写库路径验证通过。
+- **服务器→客户端**：全新空 profile 从服务器拉取已有实体；历史记录（963985）、会话（50119）等持续双向同步。
+- 删除语义：D1 保留 `deleted=1` 的 tombstone 行（与原生一致）。
+- 全程**不碰日常 profile**（876 书签始终完好）。
+
+这是推荐的验证姿势：隔离 profile + CDP 自动化，零风险、可复现。
+
+### 如何把现有 Chrome 书签导入 selfsync
+
+**正确做法：用全新隔离 profile + CDP 批量注入，让 Chrome 自己走 COMMIT 上传。** 不要直接改 D1 表（specifics 是 protobuf 二进制，手写容易出错，且 version/id_string 需与 Chrome 的 tracker 一致）。
+
+实测可行的流程（已成功导入 876 个书签）：
+1. 用全新 profile + `--sync-url` 启动 Chrome 并登录（见上文隔离 profile 方案），等 sync 到 Active。
+2. 从源 profile 的 `AccountBookmarks` JSON 读出书签（递归遍历 roots 的 children，取 `type=url` 的 `name`/`url`）。
+3. 用 CDP attach 到 `chrome://bookmarks`，在页面里跑 `chrome.bookmarks.create()` 分批注入（每批 40 个）。
+4. Chrome 自动 nudge sync，COMMIT 把实体写进 D1。实测 876 个约 30 秒全部落库。
+5. 验证：`SELECT COUNT(*) FROM sync_entities WHERE data_type_id=32904 AND deleted=0`，抽查 `hex(substr(specifics,1,80))` 确认 URL 在 protobuf 里。
+
+脚本：`/tmp/cdp-import-bookmarks.js`（注入）+ 书签提取用 Python 读 `AccountBookmarks`。
+
+**为什么不用"旧 profile 直接连 selfsync"**：那是 birthday mismatch 场景，会清空本地数据（见上文警告）。隔离 profile + 注入是零风险路径。
+
+### 本地 dev 踩坑（已修复，记录在代码注释）
+
+用 `wrangler dev` 实测发现并修复了 6 个只在运行时暴露的问题（编译期全绿但会失败）：
+1. `std::time::SystemTime::now()` 在 wasm 上 panic → 改 `js_sys::Date::now()`。
+2. D1 → SeaORM proxy 的 meta 反序列化 `num_items: null` 崩溃 → 避开 `meta()`/`first()`，用 `raw()`。
+3. D1 JSON 丢失 SQLite 类型：i32 列（`id`/`user_id`/`data_type_id`）需 `Value::Int`、i64 列（含 `num_items`/version/时间戳）需 `Value::BigInt`、bool 列（`folder`/`deleted`）需从 0/1 转 `Value::Bool` → 按列名映射。
+4. BLOB 列（`specifics`/`unique_position`）在 D1 JSON 里是 base64 字符串或字节数组 → 解码回 `Value::Bytes`，否则 GET_UPDATES 返回 `specifics=none`。
+5. admin 用 `nest` + `NormalizePathLayer` 导致 `/admin/` 404 → 改全路径 `merge`。
+6. **真实 Chrome 发 `/command/`（带尾斜杠），但 `NormalizePathLayer` 在 wasm+axum 下未生效导致 404** → 在 fetch handler 里手动 `trim_end_matches('/')` 重建 URI。这是协议测试（发 `/command`）发现不了、只有真实浏览器才暴露的 bug。
+
+## 已知技术债
+
+1. COMMIT 冲突检测读全用户实体；大数据量应改为按 `id_string` 过滤。
+2. CPU：Workers Free 10ms 不够（scrypt/pbkdf2 在用户初始化时执行），需 Workers Paid（默认 30s）。
+3. SeaORM 固定到 git commit `84f933d`；待 crates.io 发布含 `proxy` 的版本后改回正式版。
+4. ~~真实浏览器端到端验证~~ ✅ 已完成（见上）。但只测了 Chromium 登录同步；Edge 的 IMPLICIT Nigori 路径未用真实 Edge 验证。
+
+来源（Cloudflare 官方文档，2026-12-21 核实）：[Limits](https://developers.cloudflare.com/workers/platform/limits/) · [Rust](https://developers.cloudflare.com/workers/languages/rust/) · [D1](https://developers.cloudflare.com/d1/platform/limits/) · [Containers](https://developers.cloudflare.com/containers/) · [Static Assets](https://developers.cloudflare.com/workers/static-assets/) · [Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) · [Environments](https://developers.cloudflare.com/workers/platform/environments/) · [Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/) · [Rollbacks](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)
