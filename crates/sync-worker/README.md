@@ -4,7 +4,10 @@
 
 ## 状态
 
-**同步核心与原生 server 已完成 parity，已编译 + dry-run 验证。** 唯一未做的是真实浏览器端到端验证（需在 Cloudflare 上部署后完成）。
+**同步核心与原生 server 已完成 parity；真实 Chrome 和 Chromium 端到端均已验证通过。**
+
+- Chrome：用已登录 profile + `--sync-url`，876 个书签导入成功。
+- Chromium：用本 Worker 内置的 FakeGaia 登录（完全脱离 Google）+ `--sync-url`，实测 Chromium 162 完整闭环（登录 → sync engine 启动 → 书签上传 D1）。
 
 已实现（与 sync-server 逐行对齐）：
 - `#[event(fetch)]` 入口，`worker` crate 的 `axum` feature 直接调用 axum Router；protobuf 构建期复用 92 个 `.proto`，线格式一致。
@@ -16,6 +19,7 @@
 - **设备审批 / 上限**：`?client_id=` 设备准入、pending/rejected、设备上限、审批开关（写入发生在用户创建之前）。
 - **Admin 页面**：askama SSR（中英双语）挂在 `/admin/*`，含设备批准/拉黑/删除、审批开关、设备上限；同源 POST 校验。
 - gzip 请求解压、请求日志、trailing-slash 规范化（与原生中间件一致）。
+- **内置 FakeGaia**（`fake_gaia.rs`）：Dice 登录端点，让 Chromium 无需 Google 账号即可登录并同步到本 Worker。
 
 已知限制：
 - COMMIT 冲突检测读取该用户全部实体（正确但非最优；数据量大时改为只查本批 `id_string`）。
@@ -143,11 +147,35 @@ bash crates/sync-worker/test-local.sh
 
 **结论**：要让真实 Chrome 把数据同步到 selfsync-worker，必须用已登录 Google 账号的 profile + `--sync-url`（登录只用于建立身份，同步内容走你的服务器，Google 拿不到）。
 
-### 浏览器选择：用 Chrome，别用 Chromium
+### 浏览器选择：Chrome 或 Chromium + 自建 FakeGaia（本 Worker 内置）
 
-- **Chromium 无法登录 Google 账号**（2026 年现状）：Chromium 构建缺 Google OAuth client ID/secret，且 Google 从服务器侧限制了 token 签发——个人自建 key 从 Chromium 142 起被拒（`bad client id` / `Missing authorization code due to OAuth outage`），Chromium 开发者在邮件列表明确回复"这是预期行为"。社区旧 workaround（`--oauth2-client-id`）在 138 后失效。**别在注入 key / 换 flag 上浪费时间。**
-- **`--enable-local-sync-backend` 不能对接本 Worker**：源码 `loopback_server.cc` 确认它是进程内同步服务器模拟——实体存内存 `EntityMap`，状态用 `sync_pb::LoopbackServerProto` 序列化到**本地文件**，`HandleCommand()` 直接收发 protobuf 对象（返回的 `net::HTTP_OK` 只是模拟状态码）。构造函数只收本地文件路径 + 写入 task runner，**没有任何远程 URL 参数**，无法连接 HTTP 服务器。
-- **结论**：selfsync 依赖 Chrome 登录来启动 sync engine。既然目标是"数据同步到自己的服务器"，直接用 **Google Chrome** + `--sync-url`（已完整验证），用哪个内核无所谓。若坚持不用任何 Google 账号，selfsync 这条路不成立，应改 Floccus 这类扩展方案（不同协议，与本 Worker 不互通）。
+- **Chromium 无法登录 Google 账号**（2026 年现状）：Chromium 构建缺 Google OAuth client ID/secret，且 Google 从服务器侧限制了 token 签发——个人自建 key 从 Chromium 142 起被拒，Chromium 开发者在邮件列表明确回复"这是预期行为"。**别在注入 Google key / 换 flag 上浪费时间。**
+- **但 Chromium 可以用自建登录服务器**：本 Worker 内置了 FakeGaia（`src/fake_gaia.rs`）。Chromium 支持用 `--gaia-url` / `--google-apis-url` / `--lso-url` 把认证栈指向你自己的服务器，登录身份由你控制，完全不碰 Google。实测 Chromium 162 走通完整闭环（见下）。
+- **`--enable-local-sync-backend` 不能对接本 Worker**：源码 `loopback_server.cc` 确认它是进程内同步服务器模拟——实体存内存 `EntityMap`，状态用 `sync_pb::LoopbackServerProto` 序列化到**本地文件**，`HandleCommand()` 直接收发 protobuf 对象（返回的 `net::HTTP_OK` 只是模拟状态码）。构造函数只收本地文件路径 + 写入 task runner，**没有任何远程 URL 参数**，无法连接 HTTP 服务器。别走这条路。
+
+### ✅ Chromium + 内置 FakeGaia：完全脱离 Google 的同步（已验证）
+
+本 Worker 在根路径提供了 FakeGaia 端点：`POST /ListAccounts`、`GET /signin/chrome/sync`、`GET /enable_sync`、`POST /oauth2/v4/token`、`POST /oauth2/v2/tokeninfo`、`GET /oauth2/v1/userinfo`。登录身份是 `src/fake_gaia.rs` 里的 `GAIA_EMAIL`（默认 `selfsync@example.com`，可改成你的）。
+
+实测成功（Chromium 162 快照 + 本地 dev）：
+```bash
+chromium \
+  --user-data-dir=/tmp/chromium-fakegaia-test \
+  --gaia-url=http://127.0.0.1:8787/ \
+  --google-apis-url=http://127.0.0.1:8787/ \
+  --lso-url=http://127.0.0.1:8787/ \
+  --sync-url=http://127.0.0.1:8787/ \
+  --oauth2-client-id=1234 --oauth2-client-secret=2345
+```
+1. 启动后 Chromium 会探测 `/ListAccounts`、`/signin/chrome/sync`、`/oauth2/v4/token`。
+2. 打开 `chrome://settings/syncSetup`，点 **"以 selfsync@example.com 的身份继续"**（Dice sign-in 需要 consent，`chrome://signin-internals` 会显示 `Signed In, Not Consented for Sync`）。
+3. 之后 `Transport State=Active`，dev 日志出现 `POST /command?client=Chromium&client_id=<GUID>` 全 200。
+4. 书签注入后 15 秒内出现在 D1（实测 `SelfSync Worker Test` → specifics 含完整 URL）。
+
+**注意**：
+- FakeGaia 的 Dice 流程是实验性的，Chromium 版本间行为可能不同（162 验证通过；142+ 改过 OAuth）。
+- 本地 dev 是 HTTP 即可走通（Chromium 允许 `--gaia-url=http://`）；生产部署到 Cloudflare 后天然 HTTPS。
+- D1 里的用户 email 就是 `GAIA_EMAIL`——它决定了 sync 数据的归属，多用户需要让 FakeGaia 按你的账号系统发不同 email。
 
 ### ⚠️ 严重警告：绝不要用已同步过 Google 的旧 profile 连新空服务器
 

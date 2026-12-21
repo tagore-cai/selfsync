@@ -11,6 +11,7 @@ mod commit;
 mod d1bridge;
 mod device;
 mod entity;
+mod fake_gaia;
 mod get_updates;
 mod init;
 mod progress;

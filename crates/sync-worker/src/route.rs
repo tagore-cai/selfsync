@@ -54,6 +54,7 @@ pub fn router(db: DatabaseConnection, d1: Arc<D1Database>) -> Router {
             post(handle_command),
         )
         .merge(admin)
+        .merge(crate::fake_gaia::router())
         .layer(RequestDecompressionLayer::new())
         .layer(middleware::from_fn(log_request))
         .layer(NormalizePathLayer::trim_trailing_slash())
