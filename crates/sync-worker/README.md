@@ -64,10 +64,13 @@ sync 协议**没有认证**，而且 Chromium/Edge 的 sync engine 不会跟随 
    npx wrangler d1 execute selfsync-prod   --file=./schema.sql --remote
    npx wrangler d1 execute selfsync-staging --file=./schema.sql --remote
    ```
-3. 自定义域名（已配好 `example.com`，域名需接入 Cloudflare zone）：
-   - `sync.example.com` — 同步 + admin 后台
-   - `auth.example.com` — FakeGaia 登录
-   - staging 对应 `sync-staging.example.com` / `auth-staging.example.com`
+3. 自定义域名：先 `cp wrangler.example.jsonc wrangler.jsonc`，把里面的
+   `example.com` 占位符换成你的真实域名（域名需接入 Cloudflare zone），
+   `REPLACE_WITH_*` 换成 `d1 create` 输出的 ID。`wrangler.jsonc` 含真实信息，
+   已在 `.gitignore` 中，不会提交。域名规划：
+   - `sync.<你的域名>` — 同步 + admin 后台
+   - `auth.<你的域名>` — FakeGaia 登录
+   - staging 对应 `sync-staging.<你的域名>` / `auth-staging.<你的域名>`
 4. **账号初始化**：部署后访问 `https://sync.example.com/admin/login`，首次会显示
    "创建第一个管理员"——设置邮箱+密码。然后进 `/admin/accounts` 添加 Gaia 账户
    （每个账户的 email 决定其同步数据归属）。

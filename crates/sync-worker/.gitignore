@@ -2,5 +2,6 @@
 /build/
 /.wrangler/
 node_modules/
-# local secrets (never commit)
+# local secrets / real deployment config (never commit)
 .dev.vars
+/wrangler.jsonc

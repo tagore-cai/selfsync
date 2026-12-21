@@ -1,3 +1,8 @@
+// selfsync-worker 部署配置示例。
+// 使用前：cp wrangler.example.jsonc wrangler.jsonc，然后替换所有占位符：
+//   - example.com        → 你的真实域名
+//   - REPLACE_WITH_*     → wrangler d1 create 输出的 database_id
+// wrangler.jsonc 已在 .gitignore 中，含真实域名/ID，切勿提交。
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "selfsync-worker",
