@@ -60,3 +60,22 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Gaia sync accounts (managed by admins). Each is a Chromium sign-in identity
+-- via FakeGaia; its email becomes the selfsync user identity in /command.
+-- password_hash format: pbkdf2-sha256$<iterations>$<salt_b64>$<hash_b64>
+CREATE TABLE IF NOT EXISTS accounts (
+    email TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    gaia_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+-- Admin accounts are a SEPARATE set: admins manage the Gaia accounts above
+-- but do not themselves sync. This keeps management credentials out of the
+-- sync data path.
+CREATE TABLE IF NOT EXISTS admins (
+    email TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);

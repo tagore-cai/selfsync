@@ -30,12 +30,20 @@
     "run_worker_first": ["/command", "/chrome-sync/*", "/v1/*", "/healthz"]
   },
 
-  // Custom domain: Cloudflare provisions DNS + certificate automatically.
-  // SECURITY: create a Cloudflare Access application for <domain>/admin/*
-  // (both prod and staging) to protect the manage page. Do NOT put Access on
-  // /command — the browser sync engine cannot complete an interactive login.
+  // Two custom domains, one Worker:
+  //   sync.example.com  -> /command (sync), /admin (management)
+  //   auth.example.com  -> FakeGaia sign-in (/signin/*, /oauth2/*, /ListAccounts)
+  // Cloudflare provisions DNS + certificates automatically.
+  // Chromium flags: --sync-url=https://sync.example.com
+  //                 --gaia-url=https://auth.example.com
+  //                 --lso-url=https://auth.example.com
+  //                 --google-apis-url=https://auth.example.com
+  // SECURITY: optional Cloudflare Access for sync.example.com/admin/* as an
+  // extra layer; the admin now has its own email+password login. Do NOT put
+  // Access on /command or /signin/* — neither can complete interactive login.
   "routes": [
-    { "pattern": "sync.example.com", "custom_domain": true }
+    { "pattern": "sync.example.com", "custom_domain": true },
+    { "pattern": "auth.example.com", "custom_domain": true }
   ],
 
   "observability": {
@@ -55,7 +63,8 @@
         }
       ],
       "routes": [
-        { "pattern": "sync-staging.example.com", "custom_domain": true }
+        { "pattern": "sync-staging.example.com", "custom_domain": true },
+        { "pattern": "auth-staging.example.com", "custom_domain": true }
       ]
     }
   }

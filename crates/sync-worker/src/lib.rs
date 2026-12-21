@@ -5,6 +5,7 @@
 //! `proxy` feature. The protobuf definitions are reused from sync-server's
 //! proto/ directory at build time, so the wire format is identical.
 
+mod accounts;
 mod admin;
 mod auth;
 mod commit;
@@ -78,6 +79,8 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<axum::http::
     });
     req.extensions_mut().insert(route::ClientId(client_id));
     req.extensions_mut().insert(route::QueryString(query_string));
+    // Shared D1 handle for FakeGaia / admin account handlers (axum Extension).
+    req.extensions_mut().insert(Arc::clone(&d1));
 
     // Chromium appends `/command/` with a trailing slash. tower-http's
     // NormalizePathLayer did not take effect in this wasm+axum build, so

@@ -19,7 +19,8 @@
 - **设备审批 / 上限**：`?client_id=` 设备准入、pending/rejected、设备上限、审批开关（写入发生在用户创建之前）。
 - **Admin 页面**：askama SSR（中英双语）挂在 `/admin/*`，含设备批准/拉黑/删除、审批开关、设备上限；同源 POST 校验。
 - gzip 请求解压、请求日志、trailing-slash 规范化（与原生中间件一致）。
-- **内置 FakeGaia**（`fake_gaia.rs`）：Dice 登录端点，让 Chromium 无需 Google 账号即可登录并同步到本 Worker。
+- **内置 FakeGaia**（`fake_gaia.rs`）：Dice 登录端点 + 登录表单，让 Chromium 无需 Google 账号即可用自建账户登录并同步到本 Worker。
+- **统一账户体系**（`accounts.rs`）：管理员（`admins` 表，只管后台）与 Gaia 同步账户（`accounts` 表，用于 Chromium 登录）是分开的两套；管理员在 `/admin/accounts` 增删改 Gaia 账户。PBKDF2-SHA512 密码哈希 + HMAC 签名会话 cookie。首次访问 `/admin/login` 自助创建第一个管理员。
 
 已知限制：
 - COMMIT 冲突检测读取该用户全部实体（正确但非最优；数据量大时改为只查本批 `id_string`）。
@@ -60,24 +61,37 @@ sync 协议**没有认证**，而且 Chromium/Edge 的 sync engine 不会跟随 
    npx wrangler d1 execute selfsync-prod   --file=./schema.sql --remote
    npx wrangler d1 execute selfsync-staging --file=./schema.sql --remote
    ```
-3. 自定义域名：把 `wrangler.jsonc` 里 `sync.example.com` / `sync-staging.example.com`
-   换成你的真实域名（域名需接入 Cloudflare zone）。
-4. **Cloudflare Access 保护 admin**：在 Zero Trust → Access → Applications 建应用，
-   - Application domain 填 `sync.example.com/admin/*`（staging 同理填 staging 域名的 `/admin/*`）。
-   - Access policy 只允许你的账号/邮箱。
-   - 不要给 `/command` 建 Access 应用（sync engine 无法登录）。
+3. 自定义域名（已配好 `example.com`，域名需接入 Cloudflare zone）：
+   - `sync.example.com` — 同步 + admin 后台
+   - `auth.example.com` — FakeGaia 登录
+   - staging 对应 `sync-staging.example.com` / `auth-staging.example.com`
+4. **账号初始化**：部署后访问 `https://sync.example.com/admin/login`，首次会显示
+   "创建第一个管理员"——设置邮箱+密码。然后进 `/admin/accounts` 添加 Gaia 账户
+   （每个账户的 email 决定其同步数据归属）。
 5. 先部署 staging，验证后再 production：
    ```bash
    npx wrangler deploy --env staging
    npx wrangler deploy --env ""
    ```
-6. 浏览器接入：
+6. 浏览器接入（Chrome 用已登录 profile；Chromium 用内置 FakeGaia）：
    ```bash
+   # Chrome（用已登录 Google 账号的 profile）
    google-chrome-stable --sync-url=https://sync.example.com
-   microsoft-edge       --sync-url=https://sync.example.com
+
+   # Chromium（完全脱离 Google，用自建 FakeGaia）
+   chromium --user-data-dir=/tmp/xxx \
+     --sync-url=https://sync.example.com \
+     --gaia-url=https://auth.example.com \
+     --google-apis-url=https://auth.example.com \
+     --lso-url=https://auth.example.com \
+     --oauth2-client-id=1234 --oauth2-client-secret=2345
    ```
-   打开 `chrome://sync-internals` 确认 Sync Service URL；首次会有设备待审批，去
-   `https://sync.example.com/admin` 批准（该页面走 Access 登录）。
+   打开 `chrome://sync-internals` 确认 Sync Service URL；Chromium 首次需在
+   `chrome://settings/syncSetup` 登录并点"以 <email> 的身份继续"。设备审批默认关闭
+   （自动批准），如需开启去 `/admin` 管理页。
+7. **（可选）Cloudflare Access**：可给 `sync.example.com/admin/*` 加 Access 作为
+   admin 密码之外的第二层。绝不要给 `/command` 或 `/signin/*` 加 Access——浏览器
+   sync engine 和登录跳转都完成不了交互式登录。
 
 ## 公网暴露的更强保护（可选）
 
@@ -155,7 +169,11 @@ bash crates/sync-worker/test-local.sh
 
 ### ✅ Chromium + 内置 FakeGaia：完全脱离 Google 的同步（已验证）
 
-本 Worker 在根路径提供了 FakeGaia 端点：`POST /ListAccounts`、`GET /signin/chrome/sync`、`GET /enable_sync`、`POST /oauth2/v4/token`、`POST /oauth2/v2/tokeninfo`、`GET /oauth2/v1/userinfo`。登录身份是 `src/fake_gaia.rs` 里的 `GAIA_EMAIL`（默认 `selfsync@example.com`，可改成你的）。
+本 Worker 在根路径提供 FakeGaia 端点：`POST /ListAccounts`、`GET /signin/chrome/sync`（未登录时显示登录表单）、`POST /signin/submit`、`GET /enable_sync`、`POST /oauth2/v4/token` 等。
+
+**账户体系是分开的两套**（D1 的 `admins` 和 `accounts` 表）：
+- **管理员**（`admins`）：只登录 `/admin` 管理后台，不参与同步。首次访问 `/admin/login` 时若表为空，会显示"创建第一个管理员"表单自助 bootstrap。
+- **Gaia 账户**（`accounts`）：由管理员在 `/admin/accounts` 增删改，用于 Chromium 登录 FakeGaia。每个账户的 email 决定其同步数据归属（selfsync 的 user identity）。密码用 PBKDF2-SHA512 + 随机 salt 存哈希；会话是 HMAC 签名的无状态 cookie（admin 和 gaia 用不同 kind，不能混用）。
 
 实测成功（Chromium 162 快照 + 本地 dev）：
 ```bash
@@ -167,15 +185,16 @@ chromium \
   --sync-url=http://127.0.0.1:8787/ \
   --oauth2-client-id=1234 --oauth2-client-secret=2345
 ```
-1. 启动后 Chromium 会探测 `/ListAccounts`、`/signin/chrome/sync`、`/oauth2/v4/token`。
-2. 打开 `chrome://settings/syncSetup`，点 **"以 selfsync@example.com 的身份继续"**（Dice sign-in 需要 consent，`chrome://signin-internals` 会显示 `Signed In, Not Consented for Sync`）。
-3. 之后 `Transport State=Active`，dev 日志出现 `POST /command?client=Chromium&client_id=<GUID>` 全 200。
-4. 书签注入后 15 秒内出现在 D1（实测 `SelfSync Worker Test` → specifics 含完整 URL）。
+1. 管理员先在 `/admin/login` 创建自己，再进 `/admin/accounts` 添加 Gaia 账户（如 `me@example.com` + 密码）。
+2. Chromium 启动后打开 `chrome://settings/syncSetup` → 登录，会跳到 FakeGaia 登录页，输入 Gaia 账户。
+3. 登录成功后点 **"以 me@example.com 的身份继续"**（Dice consent，`chrome://signin-internals` 显示 `Signed In, Not Consented for Sync`）。
+4. `Transport State=Active`，dev 日志出现 `POST /command?client=Chromium&client_id=<GUID>` 全 200；D1 写入 `email=me@example.com` 的设备与实体。
 
 **注意**：
 - FakeGaia 的 Dice 流程是实验性的，Chromium 版本间行为可能不同（162 验证通过；142+ 改过 OAuth）。
-- 本地 dev 是 HTTP 即可走通（Chromium 允许 `--gaia-url=http://`）；生产部署到 Cloudflare 后天然 HTTPS。
-- D1 里的用户 email 就是 `GAIA_EMAIL`——它决定了 sync 数据的归属，多用户需要让 FakeGaia 按你的账号系统发不同 email。
+- 本地 dev 是 HTTP 即可走通；生产部署到 Cloudflare 后天然 HTTPS。
+- **会话密钥**：生产环境务必在 `Cargo.toml`/build 时注入 `SESSION_SECRET`（`option_env!`），否则用内置 dev 默认值——多用户场景建议改掉。
+- 多用户隔离靠不同 Gaia 账户 email；同一 email 在不同设备共享一份数据。
 
 ### ⚠️ 严重警告：绝不要用已同步过 Google 的旧 profile 连新空服务器
 

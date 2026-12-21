@@ -15,6 +15,10 @@ base64 = "0.22"
 prost = "0.13"
 rand = "0.9"
 uuid = { version = "1", features = ["v4", "js"] }
+# Password hashing for the unified account system (FakeGaia + admin login).
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

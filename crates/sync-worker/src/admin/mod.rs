@@ -10,10 +10,14 @@ mod i18n;
 mod ua;
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use worker::D1Database;
 
 use askama::Template;
 use axum::{
     Extension, Form, Router,
+    body::Body,
     extract::Path,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -36,17 +40,65 @@ const DATA_TYPE_DEVICE_INFO: i32 = 154522;
 /// router). Uses Extension<DatabaseConnection> (not State) so it merges into
 /// any router regardless of that router's state type.
 pub fn router<S: Clone + Send + Sync + 'static>(db: DatabaseConnection) -> Router<S> {
+    // Login endpoints are public; everything else requires an admin session.
     Router::new()
-        .route("/admin", get(index))
-        .route("/admin/", get(index))
-        .route("/admin/settings/device-approval", post(toggle_approval))
-        .route("/admin/settings/device-limit", post(update_limit))
-        .route("/admin/devices/clear-pending", post(clear_pending_devices))
-        .route("/admin/devices/{id}/approve", post(approve))
-        .route("/admin/devices/{id}/reject", post(reject))
-        .route("/admin/devices/{id}/delete", post(delete_device))
+        .route("/admin/login", get(login_page).post(login_submit))
+        .merge(
+            Router::new()
+                .route("/admin", get(index))
+                .route("/admin/", get(index))
+                .route("/admin/settings/device-approval", post(toggle_approval))
+                .route("/admin/settings/device-limit", post(update_limit))
+                .route("/admin/devices/clear-pending", post(clear_pending_devices))
+                .route("/admin/devices/{id}/approve", post(approve))
+                .route("/admin/devices/{id}/reject", post(reject))
+                .route("/admin/devices/{id}/delete", post(delete_device))
+                .route("/admin/accounts", get(accounts_page))
+                .route("/admin/accounts/add", post(account_add))
+                .route("/admin/accounts/delete", post(account_delete))
+                .layer(middleware::from_fn(auth_guard)),
+        )
         .layer(middleware::from_fn(check_request))
         .layer(Extension(db))
+}
+
+/// Require a valid admin session cookie; redirect to login otherwise.
+async fn auth_guard(req: axum::extract::Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let cookie = req
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| *k == crate::accounts::admin_cookie())
+        .map(|(_, v)| v.to_string());
+    let ok = cookie
+        .as_deref()
+        .and_then(|v| crate::accounts::verify_session(v, "admin"))
+        .is_some();
+    if !ok {
+        return axum::response::Redirect::to(&format!(
+            "/admin/login?next={}",
+            urlencode(&path)
+        ))
+        .into_response();
+    }
+    next.run(req).await
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 /// Refuse cross-site form POSTs. CSRF cookie/SameSite is handled by Access;
@@ -392,4 +444,197 @@ fn utc_date(ms: i64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+// ---------------------------------------------------------------- admin login
+
+async fn login_page(Extension(d1): Extension<Arc<D1Database>>) -> Response {
+    let bootstrap = crate::accounts::count_admins(&d1)
+        .await
+        .map(|n| n == 0)
+        .unwrap_or(false);
+    let (title, hint, btn, action) = if bootstrap {
+        (
+            "创建第一个管理员",
+            "系统还没有管理员。设置后请妥善保存，之后只能从 admin 页面管理。",
+            "创建并登录",
+            "/admin/login",
+        )
+    } else {
+        (
+            "selfsync 管理后台",
+            "用管理员账号登录（与 Gaia 同步账号是两套）",
+            "登录",
+            "/admin/login",
+        )
+    };
+    let html = format!(
+        r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>body{{font-family:system-ui;max-width:380px;margin:80px auto;padding:0 16px}}
+input,button{{width:100%;padding:11px;margin:7px 0;box-sizing:border-box;border:1px solid #ccc;border-radius:4px}}
+button{{background:#1a73e8;color:#fff;border:0;cursor:pointer;font-size:15px}}
+h2{{margin-bottom:4px}}p.hint{{color:#666;font-size:13px}}</style></head>
+<body><h2>{title}</h2><p class="hint">{hint}</p>
+<form method="post" action="{action}">
+<input name="email" type="email" placeholder="管理员邮箱" required>
+<input name="password" type="password" placeholder="密码" required>
+<button type="submit">{btn}</button></form></body></html>"#
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
+        html,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminLoginForm {
+    email: String,
+    password: String,
+}
+
+async fn login_submit(
+    Extension(d1): Extension<Arc<D1Database>>,
+    Form(form): Form<AdminLoginForm>,
+) -> Response {
+    let email = form.email.trim().to_lowercase();
+    if email.is_empty() || form.password.is_empty() {
+        return (StatusCode::BAD_REQUEST, "邮箱和密码不能为空").into_response();
+    }
+    // First-run bootstrap: if no admins exist, create this one.
+    let is_bootstrap = crate::accounts::count_admins(&d1)
+        .await
+        .map(|n| n == 0)
+        .unwrap_or(false);
+    if is_bootstrap {
+        if let Err(e) = crate::accounts::upsert_admin(&d1, &email, &form.password).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+        }
+    }
+    let ok = match crate::accounts::authenticate_admin(&d1, &email, &form.password).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    if ok {
+            let session = crate::accounts::make_session(&email, "admin");
+            let cookie = format!(
+                "{}={}; Path=/admin; Max-Age={}; SameSite=Lax; HttpOnly",
+                crate::accounts::admin_cookie(),
+                session,
+                crate::accounts::cookie_max_age()
+            );
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::FOUND;
+            if let Ok(v) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, v);
+            }
+            if let Ok(v) = HeaderValue::from_str("/admin") {
+                resp.headers_mut().insert(header::LOCATION, v);
+            }
+        resp
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            "管理员邮箱或密码错误",
+        )
+            .into_response()
+    }
+}
+
+// ---------------------------------------------------------------- Gaia account management
+
+async fn accounts_page(Extension(d1): Extension<Arc<D1Database>>) -> Response {
+    let accounts = match crate::accounts::list_gaia(&d1).await {
+        Ok(a) => a,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let rows = accounts
+        .iter()
+        .map(|a| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td><form method='post' action='/admin/accounts/delete' \
+                 style='display:inline'><input type='hidden' name='email' value='{}'/>\
+                 <button type='submit'>删除</button></form></td></tr>",
+                escape_html(&a.email),
+                escape_html(&a.gaia_id),
+                escape_html(&a.email)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let html = format!(
+        r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>selfsync 账户管理</title>
+<style>body{{font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px}}
+table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ddd;padding:8px;text-align:left}}
+input,button{{padding:8px;margin:4px 0}}nav a{{margin-right:14px}}</style></head>
+<body><nav><a href="/admin">设备与用户</a><a href="/admin/accounts">Gaia 账户</a></nav>
+<h2>Gaia 同步账户</h2>
+<p>这些邮箱+密码用于 Chromium 登录 FakeGaia，各自同步到独立数据空间。</p>
+<form method="post" action="/admin/accounts/add">
+<input name="email" type="email" placeholder="邮箱" required>
+<input name="password" type="password" placeholder="密码（留空则保留原密码）">
+<button type="submit">添加 / 更新</button></form>
+<table><tr><th>邮箱</th><th>Gaia ID</th><th>操作</th></tr>{rows}</table>
+</body></html>"#
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
+        html,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountForm {
+    email: String,
+    #[serde(default)]
+    password: String,
+}
+
+async fn account_add(
+    Extension(d1): Extension<Arc<D1Database>>,
+    Form(form): Form<AccountForm>,
+) -> Response {
+    let email = form.email.trim().to_lowercase();
+    if email.is_empty() {
+        return (StatusCode::BAD_REQUEST, "邮箱不能为空").into_response();
+    }
+    match crate::accounts::upsert_gaia(&d1, &email, &form.password).await {
+        Ok(()) => axum::response::Redirect::to("/admin/accounts").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountDeleteForm {
+    email: String,
+}
+
+async fn account_delete(
+    Extension(d1): Extension<Arc<D1Database>>,
+    Form(form): Form<AccountDeleteForm>,
+) -> Response {
+    match crate::accounts::delete_gaia(&d1, &form.email).await {
+        Ok(()) => axum::response::Redirect::to("/admin/accounts").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
