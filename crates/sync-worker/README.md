@@ -55,6 +55,8 @@ npx wrangler deploy --env ""
 | `REPLACE_WITH_PROD_D1_DATABASE_ID` | `d1 create` 输出的 prod ID |
 | `REPLACE_WITH_STAGING_D1_DATABASE_ID` | 同上，staging ID |
 
+D1 binding 名代码会自动兼容 `selfsync_prod`（生产）和 `DB`（示例模板/staging）——两种都能工作，按你的配置自动选。
+
 **域名规划**（两个子域，一个 Worker）：
 
 | 子域 | 用途 |
