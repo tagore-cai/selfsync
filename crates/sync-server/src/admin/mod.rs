@@ -5,6 +5,7 @@
 //! approve buttons too. Server-rendered HTML with plain form POSTs; no
 //! JavaScript.
 
+mod accounts;
 mod i18n;
 mod ua;
 
@@ -45,14 +46,27 @@ pub struct AdminConfig {
 }
 
 pub fn router(db: DatabaseConnection, config: AdminConfig) -> Router {
-    Router::new()
+    // Login is public; everything else requires an admin session.
+    let protected = Router::new()
         .route("/", get(index))
+        .route("/admin", get(index))
         .route("/settings/device-approval", post(toggle_approval))
         .route("/settings/device-limit", post(update_limit))
         .route("/devices/clear-pending", post(clear_pending_devices))
         .route("/devices/{id}/approve", post(approve))
         .route("/devices/{id}/reject", post(reject))
         .route("/devices/{id}/delete", post(delete_device))
+        .route("/users/{id}/clear", post(clear_user))
+        .route("/users/{id}/delete", post(delete_user))
+        .merge(accounts::protected_router())
+        .layer(middleware::from_fn(accounts::auth_guard));
+
+    Router::new()
+        .route(
+            "/admin/login",
+            get(accounts::login_page).post(accounts::login_submit),
+        )
+        .merge(protected)
         .layer(middleware::from_fn(check_request))
         .layer(Extension(db))
         .layer(Extension(config))
@@ -118,6 +132,7 @@ struct IndexParams {
     lang: Option<String>,
     done: Option<String>,
     device: Option<i32>,
+    user: Option<i32>,
     n: Option<u64>,
 }
 
@@ -133,6 +148,7 @@ struct DeviceRow {
 }
 
 struct UserRow {
+    id: i32,
     email: String,
     browser: String,
     devices: usize,
@@ -236,12 +252,14 @@ async fn render_index(
     let approved = with_status(device::Status::Approved);
     let rejected = with_status(device::Status::Rejected);
 
-    let users = user::Entity::find()
+    let user_models = user::Entity::find()
         .order_by(user::Column::Id, Order::Asc)
         .all(db)
-        .await?
-        .into_iter()
+        .await?;
+    let users = user_models
+        .iter()
         .map(|u| UserRow {
+            id: u.id,
             devices: devices
                 .iter()
                 .filter(|d| {
@@ -250,13 +268,13 @@ async fn render_index(
                         && d.browser_kind == u.browser_kind
                 })
                 .count(),
-            email: u.email,
-            browser: u.browser_kind,
+            email: u.email.clone(),
+            browser: u.browser_kind.clone(),
             version: u.next_version,
         })
         .collect();
 
-    let flash = flash_message(t, params, &devices, &names);
+    let flash = flash_message(t, params, &devices, &names, &user_models);
     let resume_hint = flash.is_some() && params.done.as_deref() == Some("approved");
 
     let page = AdminPage {
@@ -286,6 +304,7 @@ fn flash_message(
     params: &IndexParams,
     devices: &[device::Model],
     names: &HashMap<String, String>,
+    users: &[user::Model],
 ) -> Option<String> {
     let described = |prefix: &str| {
         let d = devices.iter().find(|d| Some(d.id) == params.device)?;
@@ -295,6 +314,19 @@ fn flash_message(
             .unwrap_or_else(|| ua::label(&d.user_agent));
         Some(format!("{prefix}: {label} ({})", d.email))
     };
+    if let Some(done) = params.done.as_deref()
+        && let Some(prefix) = match done {
+            "user-cleared" => Some(t.done_user_cleared),
+            "user-deleted" => Some(t.done_user_deleted),
+            _ => None,
+        }
+    {
+        // A deleted user is already gone from the list; show the bare prefix.
+        return Some(match users.iter().find(|u| Some(u.id) == params.user) {
+            Some(u) => format!("{prefix}: {} ({})", u.email, u.browser_kind),
+            None => prefix.to_string(),
+        });
+    }
     match params.done.as_deref()? {
         "approved" => described(t.done_approved),
         "rejected" => described(t.done_rejected),
@@ -397,6 +429,45 @@ async fn delete_device(
         Ok(None) => (StatusCode::NOT_FOUND, "no such device").into_response(),
         Err(e) => {
             tracing::error!(id, "device delete failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+async fn clear_user(Extension(db): Extension<DatabaseConnection>, Path(id): Path<i32>) -> Response {
+    let user = match user::Entity::find_by_id(id).one(&db).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such user").into_response(),
+        Err(e) => {
+            tracing::error!(id, "user lookup failed: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
+    };
+    match crate::handler::init::reset_user_data(&db, &user).await {
+        Ok(_) => Redirect::to(&format!("/?done=user-cleared&user={id}")).into_response(),
+        Err(e) => {
+            tracing::error!(id, "clear user data failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+async fn delete_user(
+    Extension(db): Extension<DatabaseConnection>,
+    Path(id): Path<i32>,
+) -> Response {
+    let user = match user::Entity::find_by_id(id).one(&db).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such user").into_response(),
+        Err(e) => {
+            tracing::error!(id, "user lookup failed: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
+    };
+    match crate::handler::init::delete_user_data(&db, &user).await {
+        Ok(()) => Redirect::to(&format!("/?done=user-deleted&user={id}")).into_response(),
+        Err(e) => {
+            tracing::error!(id, "delete user data failed: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
     }

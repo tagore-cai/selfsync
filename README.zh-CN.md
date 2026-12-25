@@ -40,7 +40,7 @@ docker compose up -d
 家里有懒猫微服盒子的话，在自家 AppStore 搜「SelfSync」，或者直接打开 `https://appstore.<盒子名>.heiyu.space/#/shop/detail/cloud.lazycat.app.chromesync`（把 `<盒子名>` 换成你的设备名）。
 
 > [!NOTE]
-> selfsync 没有登录界面，能连到端口的东西都能读你的同步数据。请在家庭局域网、NAS 或家用环境里跑。想在外面访问就放在 Tailscale、WireGuard 或 Cloudflare Zero Trust 后面。
+> 同步端口没有登录界面，能连到端口的东西都能读你的同步数据；管理端口需要邮箱密码登录。请在家庭局域网、NAS 或家用环境里跑。想在外面访问就放在 Tailscale、WireGuard 或 Cloudflare Zero Trust 后面。
 
 ## 连接浏览器
 
@@ -90,6 +90,9 @@ adb shell am force-stop com.android.chrome
 | `SELFSYNC_DB` | `selfsync.db` | SQLite 数据库路径 |
 | `SELFSYNC_ADMIN_DEVICE_LIMIT` | 未设置（20） | 设备数量上限，1–1000。设置后每次启动都会覆盖管理页的值 |
 | `SELFSYNC_ADMIN_DEVICE_APPROVAL` | 未设置（0） | `1` 开启新设备审核，`0` 关闭。设置后每次启动都会覆盖管理页的值 |
+| `SELFSYNC_GAIA_ADDR` | 未设置 | 可选的 Gaia 独立监听地址；默认 Gaia 端点与同步端口共用 |
+| `SELFSYNC_GAIA_REQUIRE_TOKEN` | 未设置（0） | `1` 要求 `/command` 带本服务签发的 OAuth Bearer token，否则 401 |
+| `SESSION_SECRET` | 开发常量 | 管理员/Gaia 会话 cookie 的 HMAC 密钥，部署前务必设为随机值 |
 | `RUST_LOG` | `selfsync_server=info,http=info` | 日志过滤（tracing-subscriber 语法） |
 <!-- /AUTO-GENERATED -->
 
@@ -97,7 +100,23 @@ Docker 镜像里默认值被覆盖为 `0.0.0.0:8080`、`0.0.0.0:8081` 和 `/data
 
 ## 管理页与设备审核
 
-管理页在单独的端口上，`SELFSYNC_ADMIN_ADDR`（默认 `127.0.0.1:8081`，只有本机能访问），列出账号和设备，支持中文和英文。
+管理页在单独的端口上，`SELFSYNC_ADMIN_ADDR`（默认 `127.0.0.1:8081`，只有本机能访问），列出账号和设备，支持中文和英文。首次访问 `http://127.0.0.1:8081/admin/login` 创建管理员；之后在 `/accounts` 增删改 Gaia 同步账户。首页「账号」区块可以清空或删除某个浏览器配置的同步数据；删除 Gaia 账户会级联清理其 OAuth 令牌和同步数据。
+
+## Gaia 登录（Chromium 完全脱离 Google）
+
+服务端内置完整的 Gaia 身份服务（Dice 登录 + OAuth2 授权码/令牌），把四个开关指向同一个地址即可：
+
+```bash
+SESSION_SECRET=$(openssl rand -hex 32) selfsync-server
+chromium --user-data-dir=$HOME/.selfsync-chromium \
+  --sync-url=http://127.0.0.1:8080 \
+  --gaia-url=http://127.0.0.1:8080 \
+  --lso-url=http://127.0.0.1:8080 \
+  --google-apis-url=http://127.0.0.1:8080 \
+  --oauth2-client-id=1234 --oauth2-client-secret=2345
+```
+
+然后在管理页 `/accounts` 添加邮箱+密码，在 Chromium 的登录页使用该账号。不同邮箱的数据完全隔离。详细机制、独立 auth host 与安全建议见 [docs/gaia.md](docs/gaia.md)。
 
 打开「新设备需要审核」后，没批准过的浏览器同步会被拒绝，直到你点「批准」；批准后浏览器下次重试就恢复，不用重启。打开开关之前已经在用的设备不受影响。待审核和黑名单里的设备请求直接拒绝，服务器不写库；已批准和待审核的设备加起来达到「设备数量上限」（默认 20）后，新设备直接拒绝、不记录。设计见 [docs/device-approval.md](docs/device-approval.md)。
 

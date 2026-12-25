@@ -78,6 +78,8 @@ pub struct Texts {
     pub local_only: &'static str,
     pub exposed: &'static str,
     pub language: &'static str,
+    pub gaia_accounts: &'static str,
+    pub logout: &'static str,
 
     pub approval_title: &'static str,
     pub approval_desc: &'static str,
@@ -127,6 +129,10 @@ pub struct Texts {
     pub done_off: &'static str,
     pub done_limit: &'static str,
     pub done_deleted: &'static str,
+    pub done_user_cleared: &'static str,
+    pub done_user_deleted: &'static str,
+    pub clear_data: &'static str,
+    pub delete_data: &'static str,
     pub resume_hint: &'static str,
 }
 
@@ -174,6 +180,8 @@ pub const ZH: Texts = Texts {
     local_only: "仅本机可访问",
     exposed: "已对外监听，请在反向代理上加认证",
     language: "界面语言",
+    gaia_accounts: "Gaia 账户",
+    logout: "退出登录",
 
     approval_title: "新设备需要审核",
     approval_desc: "打开后，没批准过的浏览器无法同步，会出现在下方「待审核」里，等你批准。关闭时，新设备连上来会自动批准。已经在待审核里的设备不受开关影响，仍要你来处理。",
@@ -223,6 +231,10 @@ pub const ZH: Texts = Texts {
     done_off: "审核已关闭，新设备会自动批准",
     done_limit: "设备数量上限已保存",
     done_deleted: "已移出黑名单",
+    done_user_cleared: "已清空同步数据",
+    done_user_deleted: "已删除该账号的同步数据",
+    clear_data: "清空数据",
+    delete_data: "删除",
     resume_hint: "浏览器会在下次重试时自动恢复同步，一般几分钟内。想马上恢复：重启浏览器，或打开 chrome://sync-internals（Edge 是 edge://sync-internals）点「Trigger GetUpdates」。不要关掉再打开同步，那样设备 ID 会变，要重新审批。",
 };
 
@@ -234,6 +246,8 @@ pub const EN: Texts = Texts {
     local_only: "local access only",
     exposed: "listening publicly; put authentication in front of it",
     language: "Language",
+    gaia_accounts: "Gaia accounts",
+    logout: "Log out",
 
     approval_title: "Require approval for new devices",
     approval_desc: "When on, browsers you haven't approved can't sync. They show up under Pending below until you approve them. When off, new devices are approved automatically. Devices already pending are not affected by this switch; they wait for you either way.",
@@ -283,6 +297,10 @@ pub const EN: Texts = Texts {
     done_off: "Approval is off; new devices are approved automatically",
     done_limit: "Device limit saved",
     done_deleted: "Unblocked",
+    done_user_cleared: "Sync data cleared",
+    done_user_deleted: "Sync data deleted",
+    clear_data: "Clear data",
+    delete_data: "Delete",
     resume_hint: "The browser resumes on its next retry, usually within a few minutes. To resume now, restart the browser, or open chrome://sync-internals (edge://sync-internals in Edge) and click Trigger GetUpdates. Don't turn sync off and on: that changes the device ID and it needs approval again.",
 };
 

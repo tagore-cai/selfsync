@@ -5,27 +5,29 @@ use axum::{
     Extension,
     body::Bytes,
     extract::{ConnectInfo, Query, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
 use prost::Message;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 
-use crate::auth::ClientIdentity;
+use crate::auth::{BrowserKind, ClientIdentity};
 use crate::db::entity::user;
 use crate::device::{self, Admission, DeviceRequest};
+use crate::gaia::{BearerPolicy, store};
 use crate::proto::sync_pb;
 use crate::util::gen_encryption_key;
 
-use super::{commit, get_updates};
+use super::{commit, get_updates, init};
 
-/// Store birthday sent to every client. See `find_or_create_user` for why it
-/// is a fixed sentinel rather than a per-user value.
-const STORE_BIRTHDAY: &str = "ProductionEnvironmentDefinition";
+/// Store birthday sent to every client. See `init::STORE_BIRTHDAY` and
+/// `find_or_create_user` for why it is a fixed sentinel.
+const STORE_BIRTHDAY: &str = init::STORE_BIRTHDAY;
 
 /// POST /command/ — handles all Chrome sync protocol messages.
 pub async fn handle_command(
     Extension(db): Extension<DatabaseConnection>,
+    policy: Option<Extension<BearerPolicy>>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
     headers: HeaderMap,
@@ -39,7 +41,48 @@ pub async fn handle_command(
         }
     };
 
-    let identity = ClientIdentity::from_request(&headers, &msg);
+    let policy = policy.map(|Extension(p)| p).unwrap_or_default();
+    let mut identity = ClientIdentity::from_request(&headers, &msg);
+    // Chromium's sync engine sends `Authorization: Bearer <access_token>` on
+    // /command (sync_server_connection_manager.cc). If it is one of our Gaia
+    // tokens, it is authoritative; otherwise fall back to `share` for legacy
+    // clients signed into Google or Edge MSA. Strict mode disables the fallback.
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let token_account = match bearer {
+        Some(tok) => match store::authenticate_bearer(&db, tok).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!("bearer token lookup failed: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+            }
+        },
+        None => None,
+    };
+    if let Some(account) = token_account {
+        if identity.browser == BrowserKind::Chromium
+            && identity.email != account.email
+            && identity.email != crate::auth::DEFAULT_EMAIL
+        {
+            tracing::warn!(
+                token_email = %account.email,
+                share = %identity.email,
+                "sync request bearer token does not match share"
+            );
+            return (StatusCode::UNAUTHORIZED, Vec::new());
+        }
+        identity.email = account.email;
+    } else if policy.require_token {
+        tracing::warn!(share = %identity.email, "sync request refused: no local OAuth token");
+        return (StatusCode::UNAUTHORIZED, Vec::new());
+    }
     // Chromium appends `client_id=<cache_guid>` to every request URL; it is
     // the only per-device id present on the very first GET_UPDATES.
     let client_id = query
@@ -92,7 +135,11 @@ pub async fn handle_command(
         }
     };
 
-    if birthday_mismatch(&msg, &user) {
+    let clearing = msg.message_contents
+        == sync_pb::client_to_server_message::Contents::ClearServerData as i32;
+    // A clear request still clears when the client's cached birthday is stale;
+    // the response carries the fresh birthday.
+    if !clearing && birthday_mismatch(&msg, &user) {
         let resp = error_response(
             &user.store_birthday,
             sync_pb::sync_enums::ErrorType::NotMyBirthday,
@@ -129,6 +176,20 @@ async fn dispatch(
     use sync_pb::client_to_server_message::Contents;
 
     let contents = msg.message_contents;
+    if contents == Contents::ClearServerData as i32 {
+        match init::reset_user_data(db, user).await {
+            Ok(updated) => {
+                tracing::info!(email = %user.email, "clear server data succeeded");
+                resp.store_birthday = Some(updated.store_birthday);
+                resp.clear_server_data = Some(sync_pb::ClearServerDataResponse {});
+            }
+            Err(e) => {
+                tracing::error!(email = %user.email, "clear server data failed: {e}");
+                resp.error_code = Some(sync_pb::sync_enums::ErrorType::TransientError as i32);
+            }
+        }
+        return;
+    }
     if contents == Contents::Commit as i32 {
         let Some(commit_msg) = msg.commit else {
             return;

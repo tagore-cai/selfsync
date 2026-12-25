@@ -1,11 +1,19 @@
 use anyhow::Result;
 use prost::Message;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Set, TransactionTrait,
+};
 
 use crate::auth::BrowserKind;
-use crate::db::entity::{sync_entity, user};
+use crate::db::entity::{device, sync_entity, user};
 use crate::proto::sync_pb;
-use crate::util::{BASE64, now_millis};
+use crate::util::{BASE64, gen_encryption_key, now_millis};
+
+/// Store birthday sent to clients. Kept as the Microsoft Edge sentinel because
+/// Edge validates this exact value at initial merge; Chromium accepts any
+/// non-empty value, so only Chromium gets a fresh birthday on reset.
+pub(crate) const STORE_BIRTHDAY: &str = "ProductionEnvironmentDefinition";
 
 const DATA_TYPE_NIGORI: i32 = 47745;
 const DATA_TYPE_BOOKMARK: i32 = 32904;
@@ -25,8 +33,8 @@ const STANDARD_BOOKMARK_FOLDERS: &[(&str, &str)] = &[
 const EDGE_EXTRA_BOOKMARK_FOLDER: (&str, &str) = ("workspace_bookmarks", "Workspaces");
 
 /// Seed permanent entities for a freshly-created user.
-pub async fn initialize_user_data(
-    db: &DatabaseConnection,
+pub(crate) async fn initialize_user_data<C: ConnectionTrait>(
+    db: &C,
     user: &user::Model,
     encryption_key: &str,
     version: &mut i64,
@@ -42,8 +50,109 @@ pub async fn initialize_user_data(
     Ok(())
 }
 
-async fn create_bookmark_permanent_folders(
+/// Wipe every sync entity for `user`, rotate the profile's encryption key and
+/// store birthday, and seed fresh permanent entities (Nigori + bookmark
+/// folders).
+///
+/// Chromium notices the new birthday via `NOT_MY_BIRTHDAY` and restarts sync.
+/// Edge validates its fixed birthday sentinel at initial merge, so it keeps
+/// the sentinel; its version counter stays monotonic instead so new permanent
+/// entities are newer than existing progress markers.
+pub(crate) async fn reset_user_data(
     db: &DatabaseConnection,
+    user: &user::Model,
+) -> Result<user::Model> {
+    let browser = user.browser();
+    let txn = db.begin().await?;
+    sync_entity::Entity::delete_many()
+        .filter(sync_entity::Column::UserId.eq(user.id))
+        .exec(&txn)
+        .await?;
+
+    let birthday = match browser {
+        BrowserKind::Chromium => uuid::Uuid::new_v4().to_string(),
+        BrowserKind::Edge => STORE_BIRTHDAY.to_string(),
+    };
+    let encryption_key = gen_encryption_key();
+    let mut next_version = match browser {
+        BrowserKind::Chromium => 1,
+        BrowserKind::Edge => user.next_version.max(1),
+    };
+    initialize_user_data(&txn, user, &encryption_key, &mut next_version).await?;
+
+    let mut active: user::ActiveModel = user.clone().into();
+    active.store_birthday = Set(birthday);
+    active.encryption_key = Set(encryption_key);
+    active.next_version = Set(next_version);
+    let updated = active.update(&txn).await?;
+    txn.commit().await?;
+    tracing::info!(
+        user_id = updated.id,
+        %browser,
+        store_birthday = %updated.store_birthday,
+        "user sync data reset"
+    );
+    Ok(updated)
+}
+
+/// Delete one profile's synced entities, device rows, and user row inside an
+/// existing transaction.
+async fn delete_profile_rows<C: ConnectionTrait>(txn: &C, user: &user::Model) -> Result<()> {
+    sync_entity::Entity::delete_many()
+        .filter(sync_entity::Column::UserId.eq(user.id))
+        .exec(txn)
+        .await?;
+    device::Entity::delete_many()
+        .filter(device::Column::Email.eq(&user.email))
+        .filter(device::Column::BrowserKind.eq(&user.browser_kind))
+        .exec(txn)
+        .await?;
+    user::Entity::delete_by_id(user.id).exec(txn).await?;
+    Ok(())
+}
+
+/// Remove one `(email, browser)` profile: its sync entities, device rows, and
+/// the user row itself. The next sync recreates the profile from scratch.
+pub(crate) async fn delete_user_data(
+    db: &DatabaseConnection,
+    user: &user::Model,
+) -> Result<()> {
+    let txn = db.begin().await?;
+    delete_profile_rows(&txn, user).await?;
+    txn.commit().await?;
+    tracing::info!(
+        user_id = user.id,
+        email = %user.email,
+        browser = %user.browser_kind,
+        "user sync data deleted"
+    );
+    Ok(())
+}
+
+/// Remove every sync profile, device row, and sync entity for `email` inside
+/// an existing transaction. Returns how many `(email, browser)` profiles were
+/// removed.
+pub(crate) async fn delete_email_data_in<C: ConnectionTrait>(
+    txn: &C,
+    email: &str,
+) -> Result<usize> {
+    let profiles = user::Entity::find()
+        .filter(user::Column::Email.eq(email))
+        .all(txn)
+        .await?;
+    for profile in &profiles {
+        delete_profile_rows(txn, profile).await?;
+    }
+    // Pending devices can exist before any user row is created.
+    device::Entity::delete_many()
+        .filter(device::Column::Email.eq(email))
+        .exec(txn)
+        .await?;
+    Ok(profiles.len())
+}
+
+async fn create_bookmark_permanent_folders<C: ConnectionTrait>(
+    db: &C,
     user_id: i32,
     version: &mut i64,
     browser: BrowserKind,
@@ -67,8 +176,8 @@ async fn create_bookmark_permanent_folders(
     Ok(())
 }
 
-async fn create_permanent_bookmark(
-    db: &DatabaseConnection,
+async fn create_permanent_bookmark<C: ConnectionTrait>(
+    db: &C,
     user_id: i32,
     version: &mut i64,
     tag: &str,
@@ -109,8 +218,8 @@ async fn create_permanent_bookmark(
     Ok(id_string)
 }
 
-async fn create_nigori_node(
-    db: &DatabaseConnection,
+async fn create_nigori_node<C: ConnectionTrait>(
+    db: &C,
     user_id: i32,
     version: &mut i64,
     encryption_key: &str,

@@ -21,6 +21,8 @@ header .wrap{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;justif
 .langs a{display:flex;align-items:center;height:36px;padding:0 12px;color:var(--ink);text-decoration:none;font-size:13px}
 .langs a+a{border-left:1px solid var(--btn-line)}
 .langs a[aria-current]{background:var(--ink);color:var(--card)}
+.toplink{color:var(--accent);text-decoration:none;background:none;border:0;padding:0;font:inherit;cursor:pointer}
+.toplink:hover{text-decoration:underline}
 main.wrap{display:flex;flex-direction:column;gap:24px;padding-top:28px;padding-bottom:72px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .switch-card{display:flex;flex-wrap:wrap;gap:20px;align-items:center;justify-content:space-between;padding:24px}
@@ -88,6 +90,8 @@ td:first-child{min-width:220px}
 <div class="brand"><b class="mono">selfsync</b><span class="hint">{{ t.admin }}</span><span class="hint mono">v{{ version }}</span></div>
 <div class="meta">
 <span>{{ t.admin_port }} <span class="mono addr">{{ admin_addr }}</span> · {% if loopback %}{{ t.local_only }}{% else %}{{ t.exposed }}{% endif %}</span>
+<a class="toplink" href="/accounts">{{ t.gaia_accounts }}</a>
+<form method="post" action="/logout"><button type="submit" class="toplink">{{ t.logout }}</button></form>
 <nav class="langs" aria-label="{{ t.language }} / Language">
 <a href="/?lang=zh" lang="zh-CN"{% if lang == "zh" %} aria-current="true"{% endif %}>中文</a>
 <a href="/?lang=en" lang="en"{% if lang == "en" %} aria-current="true"{% endif %}>English</a>
@@ -209,10 +213,16 @@ td:first-child{min-width:220px}
 {% else %}
 <div class="scroll">
 <table>
-<thead><tr><th scope="col">{{ t.col_account }}</th><th scope="col">{{ t.col_browser }}</th><th scope="col">{{ t.col_approved_devices }}</th><th scope="col">{{ t.col_data_version }}</th></tr></thead>
+<thead><tr><th scope="col">{{ t.col_account }}</th><th scope="col">{{ t.col_browser }}</th><th scope="col">{{ t.col_approved_devices }}</th><th scope="col">{{ t.col_data_version }}</th><th scope="col"><span class="sr">{{ t.col_actions }}</span></th></tr></thead>
 <tbody>
 {% for u in users %}
-<tr><td>{{ u.email }}</td><td class="dim">{{ u.browser }}</td><td>{{ u.devices }}</td><td class="mono">{{ u.version }}</td></tr>
+<tr>
+<td>{{ u.email }}</td>
+<td class="dim">{{ u.browser }}</td>
+<td>{{ u.devices }}</td>
+<td class="mono">{{ u.version }}</td>
+<td class="act"><div class="actions"><form method="post" action="/users/{{ u.id }}/clear"><button type="submit" class="btn small" aria-label="{{ t.clear_data }} {{ u.email }}">{{ t.clear_data }}</button></form><form method="post" action="/users/{{ u.id }}/delete"><button type="submit" class="btn small danger" aria-label="{{ t.delete_data }} {{ u.email }}">{{ t.delete_data }}</button></form></div></td>
+</tr>
 {% endfor %}
 </tbody>
 </table>

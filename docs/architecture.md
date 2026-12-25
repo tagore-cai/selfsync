@@ -25,7 +25,7 @@
 ```
 selfsync/
 ├── crates/
-│   ├── sync-server/     # Chrome / Edge 同步服务器
+│   ├── sync-server/     # Chrome / Edge 同步服务器 + Gaia 身份服务
 │   │   ├── proto/       # 92 个 Chromium .proto 协议文件
 │   │   ├── build.rs     # prost-build 编译 proto
 │   │   └── src/
@@ -34,16 +34,24 @@ selfsync/
 │   │       ├── auth.rs       # BrowserKind + ClientIdentity 解析
 │   │       ├── progress.rs   # 进度 token 编解码
 │   │       ├── util.rs       # 共享工具 (gen_id, now_millis 等)
+│   │       ├── gaia/         # 完整 Gaia 身份服务（详见 docs/gaia.md）
+│   │       │   ├── crypto.rs   # PBKDF2 哈希、HMAC 会话、gaia_id 派生
+│   │       │   ├── store.rs    # admins / accounts / oauth_codes / oauth_tokens
+│   │       │   ├── signin.rs   # Dice 登录响应 + 登录页
+│   │       │   └── oauth.rs    # OAuth2 授权码/token/tokeninfo/userinfo
 │   │       ├── db/
 │   │       │   ├── mod.rs       # 连接池、启动时跑 Migrator::up
-│   │       │   ├── entity/      # sea-orm Model（user / sync_entity）
+│   │       │   ├── entity/      # sea-orm Model（user / sync_entity / gaia_* / oauth_*）
 │   │       │   └── migrator/    # sea-orm-migration 迁移文件
+│   │       ├── admin/       # 管理页（登录 + Gaia 账户管理 + 设备审核）
 │   │       └── handler/
-│   │           ├── mod.rs       # log_request 中间件 + Diagnostic stub
-│   │           ├── sync.rs      # POST /command/ 分发
+│   │           ├── mod.rs       # log_request 中间件
+│   │           ├── sync.rs      # POST /command/ 分发 + Bearer 身份校验 + CLEAR_SERVER_DATA
+│   │           ├── event.rs     # POST /event：SyncDisabledEvent 接收与日志
 │   │           ├── commit.rs    # COMMIT: 创建/更新实体
 │   │           ├── get_updates.rs # GET_UPDATES: 按版本查询
-│   │           └── init.rs      # 用户初始化（Nigori + 永久书签文件夹）
+│   │           └── init.rs      # 用户初始化、清空与删除同步数据
+│   ├── sync-worker/     # Cloudflare Workers + D1 移植版
 │   └── nigori/          # Nigori 加密库
 │       └── src/
 │           ├── lib.rs       # Nigori: encrypt/decrypt/get_key_name
@@ -85,6 +93,8 @@ selfsync/
 |---|---|
 | `m20260101_000001_initial` | v0.1.1 schema：`users`（email UNIQUE）+ `sync_entities` + 索引 |
 | `m20260425_000001_users_add_browser_kind` | 加 `browser_kind` 列；rebuild `users` 去掉 column-level UNIQUE；建复合唯一索引 `(email, browser_kind)`；旧用户 backfill 为 `chromium` |
+| `m20261015_000001_devices` | 加 `devices` 与 `settings` 表（设备审核与上限） |
+| `m20261225_000001_gaia` | 加 `admins`、`accounts`、`oauth_codes`、`oauth_tokens` 表（Gaia 身份与 OAuth2） |
 
 启动时自动应用未应用的迁移，`seaql_migrations` 表追踪状态。**升级直接换二进制**，不需要删 db。
 
@@ -97,6 +107,17 @@ selfsync/
 | `/sync/v1/diagnosticData/Diagnostic.SendCheckResult()[/]`、`/v1/diagnosticData/Diagnostic.SendCheckResult()[/]` | Edge MSA 私有端点 stub。返回真实 MSA 的 6 字节 `0a 04 08 01 10 01` 成功响应。仅 BookmarkDataTypeController 在初始化时强依赖；其他 data type 不挂这个端点。 |
 
 未匹配的请求由 axum 默认返回 405/404（在中间件 `log_request` 里被记录），便于早期发现新端点。
+
+## Gaia 身份服务
+
+原生 server 在同步端口上挂载完整的 Gaia 兼容实现（也可由 `--gaia-addr` / `SELFSYNC_GAIA_ADDR` 独立暴露），让 Chromium 通过 `--gaia-url`、`--lso-url`、`--google-apis-url` 完全脱离 Google 登录并同步。
+
+- 身份与数据分离：`--gaia-url` 负责交互式登录与 Dice 授权码，`--google-apis-url` 负责 OAuth2 令牌签发/校验，`--sync-url` 负责 `/command` 数据面。Chromium 对 `/command` 设 `credentials_mode = Omit`（不带 cookie），并发送 `Authorization: Bearer <access_token>`，所以身份靠 token 与 `share` 关联，与两个 host 是否同源无关。
+- 两套身份：`admins`（管理后台，首次登录自助创建）与 `accounts`（Gaia 同步账户，由管理员在 `/accounts` 增删改）。密码 PBKDF2-HMAC-SHA512 + 随机盐，会话为 HMAC-SHA256 签名无状态 cookie；哈希与 cookie 格式兼容 `sync-worker`。
+- Dice 与 OAuth2 闭环：`/signin/chrome/sync` 签发一次性 5 分钟授权码，`/oauth2/v4/token` 交换数据库支持的 access/refresh token，`/oauth2/v2/tokeninfo`、`/oauth2/v1/userinfo`、`/GetUserInfo` 均按 token 解析真实账号，`/o/oauth2/revoke` 撤销令牌。
+- 数据清理：管理页「账号」可按 `(email, browser)` 清空或删除同步数据；删除 Gaia 账户会级联清理 OAuth token/code、同步 profile、实体与设备记录。Chromium 的「重置同步」由 `/command` 的 `CLEAR_SERVER_DATA` 处理，关闭同步事件由 `/event` 接收。
+- `/command` 默认混合 Bearer 校验：本地 token 有效时以其邮箱为权威身份，否则回退 `share` 以兼容旧部署；`SELFSYNC_GAIA_REQUIRE_TOKEN=1` 开启严格模式（无本地有效 token 返回 401）。
+- 完整端点、启动参数、安全注意事项见 [docs/gaia.md](gaia.md)。
 
 ## Nigori 加密库
 
@@ -135,11 +156,18 @@ Rust 实现的 [Nigori 协议](https://www.cl.cam.ac.uk/~drt24/nigori/nigori-ove
 |---|---|---|
 | `/` | GET | HTML 用户面板 |
 | `/healthz` | GET | 存活检查（返回 `ok`） |
-| `/command/`、`/command` | POST | Chrome 同步协议入口 |
+| `/command/`、`/command` | POST | Chrome 同步协议入口（含 `CLEAR_SERVER_DATA` 清空同步数据） |
+| `/event` | POST | Chromium 同步事件：记录 `SyncDisabledEvent`，返回空 `EventResponse` |
 | `/chrome-sync/command/`、`/chrome-sync/command` | POST | 备选路径（配合 `--sync-url=http://host:port/chrome-sync`） |
 | `/v1/feeds/me/syncEntities[/command][/]` | POST | Edge 的同步路径变体 |
 | `/sync/v1/diagnosticData/Diagnostic.SendCheckResult()[/]` | POST | Edge MSA 私有端点 stub（返回与真实 MSA 完全一致的 6 字节成功响应——`BookmarkDataTypeController` 初始化必需） |
 | `/v1/diagnosticData/Diagnostic.SendCheckResult()[/]` | POST | 同上，备用前缀 |
+| `/signin/chrome/sync`、`/signin/submit`、`/enable_sync`、`/ServiceLogin`、`/Logout`、`/blank.html`、`/chrome/blank.html` | GET/POST | Gaia Dice 登录与登出（见 `docs/gaia.md`） |
+| `/ListAccounts`、`/GetCheckConnectionInfo` | GET/POST | Gaia LSO 探测端点 |
+| `/o/oauth2/auth`、`/oauth2/v4/auth` | GET | OAuth2 授权端点，签发一次性 code |
+| `/oauth2/v4/token`、`/o/oauth2/token` | POST | OAuth2 授权码 / refresh_token 交换 |
+| `/oauth2/v2/tokeninfo`、`/oauth2/v1/userinfo`、`/GetUserInfo` | GET/POST | 按 access_token 解析 Gaia 账号 |
+| `/o/oauth2/revoke` | POST | 撤销 OAuth2 token |
 <!-- /AUTO-GENERATED -->
 
 尾部斜杠由 `NormalizePathLayer` 统一处理，浏览器追加的 `/command/` 也能正确路由到对应 handler。

@@ -41,7 +41,7 @@ npx wrangler deploy --env staging
 npx wrangler deploy --env ""
 ```
 
-部署后打开 `https://sync.<你的域名>/admin/login`，首次会显示"创建第一个管理员"——设置邮箱和密码。然后进 `/admin/accounts` 添加 Gaia 账户。服务端即就绪。
+部署后打开 `https://sync.<你的域名>/admin/login`，首次会显示"创建第一个管理员"——设置邮箱和密码。然后进 `/admin/`<u>`accounts`</u> 添加 Gaia 账户。服务端即就绪。
 
 ---
 
@@ -49,21 +49,21 @@ npx wrangler deploy --env ""
 
 `wrangler.jsonc` 由 `wrangler.example.jsonc` 复制而来，**已被 `.gitignore` 忽略**（真实域名/ID 不入库）。需要替换的占位符：
 
-| 占位符 | 替换为 |
-|---|---|
-| `example.com` | 你的真实域名（见下方规划） |
-| `REPLACE_WITH_PROD_D1_DATABASE_ID` | `d1 create` 输出的 prod ID |
-| `REPLACE_WITH_STAGING_D1_DATABASE_ID` | 同上，staging ID |
+| 占位符                                   | 替换为                     |
+| ------------------------------------- | ----------------------- |
+| `example.com`                         | 你的真实域名（见下方规划）           |
+| `REPLACE_WITH_PROD_D1_DATABASE_ID`    | `d1 create` 输出的 prod ID |
+| `REPLACE_WITH_STAGING_D1_DATABASE_ID` | 同上，staging ID           |
 
 D1 binding 名代码会自动兼容 `selfsync_prod`（生产）和 `DB`（示例模板/staging）——两种都能工作，按你的配置自动选。
 
 **域名规划**（两个子域，一个 Worker）：
 
-| 子域 | 用途 |
-|---|---|
-| `sync.<域名>` | `/command` 同步、`/admin` 管理后台 |
-| `auth.<域名>` | FakeGaia 登录（`/signin/*`、`/oauth2/*`、`/ListAccounts`） |
-| `sync-staging.<域名>` / `auth-staging.<域名>` | staging 环境（独立 Worker + 独立 D1） |
+| 子域                                        | 用途                                                   |
+| ----------------------------------------- | ---------------------------------------------------- |
+| `sync.<域名>`                               | `/command` 同步、`/admin` 管理后台                          |
+| `auth.<域名>`                               | FakeGaia 登录（`/signin/*`、`/oauth2/*`、`/ListAccounts`） |
+| `sync-staging.<域名>` / `auth-staging.<域名>` | staging 环境（独立 Worker + 独立 D1）                        |
 
 DNS 和证书由 Cloudflare Custom Domain 自动配置，无需手动管理。
 
@@ -73,9 +73,9 @@ DNS 和证书由 Cloudflare Custom Domain 自动配置，无需手动管理。
 
 两套身份，**互不混用**：
 
-| 身份 | 存储 | 用途 |
-|---|---|---|
-| 管理员 | `admins` 表 | 只登录 `/admin` 管理后台，不参与同步 |
+| 身份      | 存储           | 用途                                      |
+| ------- | ------------ | --------------------------------------- |
+| 管理员     | `admins` 表   | 只登录 `/admin` 管理后台，不参与同步                 |
 | Gaia 账户 | `accounts` 表 | Chromium 登录 FakeGaia，每个 email 是独立同步数据空间 |
 
 - 管理员首次访问 `/admin/login` 自助创建；之后在 `/admin/accounts` 增删改 Gaia 账户。
@@ -94,6 +94,7 @@ DNS 和证书由 Cloudflare Custom Domain 自动配置，无需手动管理。
 ```bash
 google-chrome-stable --sync-url=https://sync.<你的域名>
 ```
+
 用已登录 Google 账号的 profile 打开并开启同步。登录只用于建立身份，同步内容走你的服务器。
 
 ### Chromium（完全脱离 Google，推荐隐私场景）
@@ -108,6 +109,7 @@ chromium --user-data-dir=$HOME/.selfsync-chromium \
 ```
 
 然后：
+
 1. 打开 `chrome://settings/syncSetup` → 点登录 → 跳转到 FakeGaia 登录页。
 2. 输入在 `/admin/accounts` 添加的 Gaia 账户邮箱 + 密码。
 3. 回到设置页点"以 `<email>` 的身份继续"（Dice consent）。
@@ -123,11 +125,11 @@ chromium --user-data-dir=$HOME/.selfsync-chromium \
 
 登录 `https://sync.<你的域名>/admin`：
 
-| 页面 | 功能 |
-|---|---|
-| `/admin`（设备与用户） | 查看设备/账号；批准或拉黑设备；开关"新设备需要审批"；设备上限（1-1000） |
-| `/admin/accounts` | 增删改 Gaia 同步账户（邮箱 + 密码） |
-| `/admin/login` | 管理员登录 / 首次创建 |
+| 页面                | 功能                                       |
+| ----------------- | ---------------------------------------- |
+| `/admin`（设备与用户）   | 查看设备/账号；批准或拉黑设备；开关"新设备需要审批"；设备上限（1-1000） |
+| `/admin/accounts` | 增删改 Gaia 同步账户（邮箱 + 密码）                   |
+| `/admin/login`    | 管理员登录 / 首次创建                             |
 
 - **设备审批**：默认关闭（新设备自动批准）。开启后新设备进"待审批"，浏览器收到 `TRANSIENT_ERROR` 自动重试，点"批准"后下次重试恢复。
 - **设备上限**：默认 20，只计"已批准 + 待审批"，拉黑不占额度。

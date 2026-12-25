@@ -40,7 +40,7 @@ Grab a release for your platform from [GitHub Releases](https://github.com/loyal
 If you run a Lazycat box, search "SelfSync" in your AppStore, or open it directly at `https://appstore.<your-box>.heiyu.space/#/shop/detail/cloud.lazycat.app.chromesync` (replace `<your-box>` with your device name).
 
 > [!NOTE]
-> selfsync has no login screen — anything that can reach the port can read your synced data. Run it on your home LAN, NAS, or homelab. To access it from outside your network, put it behind Tailscale, WireGuard, or Cloudflare Zero Trust.
+> The sync port has no login screen — anything that can reach it can read your synced data. The admin port now requires an email/password login. Run it on your home LAN, NAS, or homelab. To access it from outside your network, put it behind Tailscale, WireGuard, or Cloudflare Zero Trust.
 
 ## Connect your browser
 
@@ -90,6 +90,9 @@ Replace `<host>` with your selfsync host (LAN IP, NAS hostname, or Tailscale nam
 | `SELFSYNC_DB` | `selfsync.db` | SQLite database path |
 | `SELFSYNC_ADMIN_DEVICE_LIMIT` | unset (20) | Device cap, 1-1000. When set, overrides the admin page value on startup |
 | `SELFSYNC_ADMIN_DEVICE_APPROVAL` | unset (0) | `1` requires approval for new devices, `0` disables it. When set, overrides the admin page value on startup |
+| `SELFSYNC_GAIA_ADDR` | unset | Optional dedicated Gaia listener; by default Gaia shares the sync port |
+| `SELFSYNC_GAIA_REQUIRE_TOKEN` | unset (0) | `1` requires a locally issued OAuth Bearer token on `/command` (401 otherwise) |
+| `SESSION_SECRET` | dev constant | HMAC key for admin/Gaia session cookies; set a random value before exposing |
 | `RUST_LOG` | `selfsync_server=info,http=info` | Log filter (tracing-subscriber syntax) |
 <!-- /AUTO-GENERATED -->
 
@@ -97,7 +100,23 @@ In the Docker image the defaults are overridden to `0.0.0.0:8080`, `0.0.0.0:8081
 
 ## Admin page and device approval
 
-The admin page runs on its own port, `SELFSYNC_ADMIN_ADDR` (default `127.0.0.1:8081`, this machine only). It lists accounts and devices, in English or Chinese.
+The admin page runs on its own port, `SELFSYNC_ADMIN_ADDR` (default `127.0.0.1:8081`, this machine only). It lists accounts and devices, in English or Chinese. On first visit, create an admin at `http://127.0.0.1:8081/admin/login`; then manage Gaia sync accounts at `/accounts`. The Accounts table on the home page can clear or delete a profile's sync data; deleting a Gaia account also removes its OAuth tokens and synced data.
+
+## Gaia sign-in (Chromium without Google)
+
+The server bundles a full Gaia-compatible identity service (Dice sign-in + OAuth2 authorization code/token flow). Point all four flags at the same address:
+
+```bash
+SESSION_SECRET=$(openssl rand -hex 32) selfsync-server
+chromium --user-data-dir=$HOME/.selfsync-chromium \
+  --sync-url=http://127.0.0.1:8080 \
+  --gaia-url=http://127.0.0.1:8080 \
+  --lso-url=http://127.0.0.1:8080 \
+  --google-apis-url=http://127.0.0.1:8080 \
+  --oauth2-client-id=1234 --oauth2-client-secret=2345
+```
+
+Add an email/password Gaia account under `/accounts`, then sign in with it in Chromium. Each email has its own isolated sync data. See [docs/gaia.md](docs/gaia.md) for separate auth hosts, Bearer enforcement, and security notes.
 
 Turn on **Require approval for new devices** and any browser you haven't approved is refused until you click **Approve**; it then resumes on its next retry, no restart needed. Devices already in use when you turn it on keep working. Pending and blocked devices are refused without the server writing anything, and once approved plus pending devices reach the **Device limit** (default 20), new devices are refused without being recorded. See [docs/device-approval.md](docs/device-approval.md).
 

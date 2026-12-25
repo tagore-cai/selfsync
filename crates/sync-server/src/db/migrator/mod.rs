@@ -8,6 +8,7 @@ use sea_orm_migration::prelude::*;
 mod m20260101_000001_initial;
 mod m20260425_000001_users_add_browser_kind;
 mod m20261015_000001_devices;
+mod m20261225_000001_gaia;
 
 pub struct Migrator;
 
@@ -18,6 +19,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260101_000001_initial::Migration),
             Box::new(m20260425_000001_users_add_browser_kind::Migration),
             Box::new(m20261015_000001_devices::Migration),
+            Box::new(m20261225_000001_gaia::Migration),
         ]
     }
 }

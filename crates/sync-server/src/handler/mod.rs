@@ -1,8 +1,10 @@
 mod commit;
+mod event;
 mod get_updates;
-mod init;
+pub(crate) mod init;
 pub(crate) mod sync;
 
+pub use event::handle_event;
 pub use sync::handle_command;
 
 use axum::{extract::Request, middleware::Next, response::Response};

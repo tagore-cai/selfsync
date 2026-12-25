@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod db;
 mod device;
+mod gaia;
 mod handler;
 mod progress;
 mod proto;
@@ -14,8 +15,12 @@ use axum::{
     routing::{get, post},
 };
 use clap::Parser;
+use sea_orm::DatabaseConnection;
 use tower::Layer;
-use tower_http::{decompression::RequestDecompressionLayer, normalize_path::NormalizePathLayer};
+use tower_http::{
+    decompression::RequestDecompressionLayer,
+    normalize_path::{NormalizePath, NormalizePathLayer},
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -52,6 +57,25 @@ struct Cli {
         value_parser = clap::value_parser!(u8).range(0..=1)
     )]
     device_approval: Option<u8>,
+
+    /// Optional dedicated TCP address for Gaia sign-in/OAuth endpoints
+    /// (e.g. on a separate auth host). Gaia is always also mounted on the
+    /// sync listener so a single --sync-url/--gaia-url address works.
+    #[arg(long, env = "SELFSYNC_GAIA_ADDR")]
+    gaia_addr: Option<String>,
+
+    /// Require a locally issued OAuth Bearer token on /command (HTTP 401
+    /// otherwise). Off by default to keep Google-signed-in Chromium working.
+    #[arg(
+        long,
+        env = "SELFSYNC_GAIA_REQUIRE_TOKEN",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false
+    )]
+    gaia_require_token: bool,
 }
 
 #[tokio::main]
@@ -69,6 +93,11 @@ async fn main() -> anyhow::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         "selfsync server starting"
     );
+    if gaia::crypto::is_default_secret() {
+        tracing::warn!(
+            "SESSION_SECRET is not set; using the development default. Set a random SESSION_SECRET before exposing Gaia or the admin page."
+        );
+    }
 
     let db = db::connect(&cli.db).await?;
     tracing::info!(db_path = %cli.db, "database connected");
@@ -85,28 +114,17 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/command", post(handler::handle_command))
-        .route("/chrome-sync/command", post(handler::handle_command))
-        // Edge sync endpoint. Edge derives from Chromium, so when --sync-url is
-        // set to ".../v1/feeds/me/syncEntities" the engine appends /command/.
-        .route(
-            "/v1/feeds/me/syncEntities/command",
-            post(handler::handle_command),
-        )
-        .layer(middleware::from_fn(handler::log_request))
-        .layer(RequestDecompressionLayer::new())
-        .layer(Extension(db.clone()));
-
-    // Browsers append a trailing slash (`/command/`); normalize it away so the
-    // route table only declares the slashless form.
-    let app = NormalizePathLayer::trim_trailing_slash().layer(app);
+    let app = app_router(
+        db.clone(),
+        gaia::BearerPolicy {
+            require_token: cli.gaia_require_token,
+        },
+    );
 
     let admin_listener = tokio::net::TcpListener::bind(&cli.admin_addr).await?;
     let admin_bound = admin_listener.local_addr()?;
     let admin_app = admin::router(
-        db,
+        db.clone(),
         admin::AdminConfig {
             addr: admin_bound.to_string(),
             loopback: admin_bound.ip().is_loopback(),
@@ -130,7 +148,59 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
     let admin = axum::serve(admin_listener, admin_app);
-    tokio::try_join!(async { sync.await }, async { admin.await },)?;
+
+    let gaia_listener_task = async {
+        let Some(addr) = cli.gaia_addr.as_deref() else {
+            return Ok::<(), std::io::Error>(());
+        };
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        let gaia_app = Router::new()
+            .merge(gaia::router())
+            .layer(middleware::from_fn(handler::log_request))
+            .layer(Extension(db.clone()));
+        let gaia_app = NormalizePathLayer::trim_trailing_slash().layer(gaia_app);
+        tracing::info!(bind_addr = %bound, "Gaia auth listener listening");
+        axum::serve(
+            listener,
+            axum::ServiceExt::<axum::extract::Request>::into_make_service(gaia_app),
+        )
+        .await?;
+        Ok(())
+    };
+
+    tokio::try_join!(
+        async { sync.await },
+        async { admin.await },
+        gaia_listener_task,
+    )?;
 
     Ok(())
 }
+
+/// Main sync + Gaia router. Shared with integration tests.
+fn app_router(db: DatabaseConnection, policy: gaia::BearerPolicy) -> NormalizePath<Router> {
+    let app = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/command", post(handler::handle_command))
+        .route("/chrome-sync/command", post(handler::handle_command))
+        .route("/event", post(handler::handle_event))
+        // Edge sync endpoint. Edge derives from Chromium, so when --sync-url is
+        // set to ".../v1/feeds/me/syncEntities" the engine appends /command/.
+        .route(
+            "/v1/feeds/me/syncEntities/command",
+            post(handler::handle_command),
+        )
+        .merge(gaia::router())
+        .layer(middleware::from_fn(handler::log_request))
+        .layer(RequestDecompressionLayer::new())
+        .layer(Extension(db))
+        .layer(Extension(policy));
+
+    // Browsers append a trailing slash (`/command/`); normalize it away so the
+    // route table only declares the slashless form.
+    NormalizePathLayer::trim_trailing_slash().layer(app)
+}
+
+#[cfg(test)]
+mod tests;
